@@ -1,279 +1,161 @@
-"""
-Institutional Multi-Agent Trading Intelligence
-Streamlit front end for Forex, Gold and commodity research.
-Run locally: streamlit run app.py
-"""
-import os
-import json
-from datetime import datetime, timezone
-import pandas as pd
-import streamlit as st
-import plotly.graph_objects as go
+import html, os, time
+import pandas as pd, plotly.graph_objects as go, streamlit as st
+import workflow as wf
 
-from workflow import (
-    fetch_market_data, analyse_market, run_multi_agent_workflow,
-    get_market_news, validate_and_build_trade_plan, available_models,
-)
-
-st.set_page_config(
-    page_title="AURUM | Multi-Agent Trading Intelligence",
-    page_icon="📈",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
-
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap');
-html, body, [class*="css"] { font-family: 'Manrope', sans-serif; }
-.stApp { background: radial-gradient(ellipse at 10% 0%, #152b3b 0%, #0a111b 42%, #080d15 100%); }
-section[data-testid="stSidebar"] { background: #0c1723; border-right: 1px solid #233548; }
-.block-container { padding-top: 1.4rem; max-width: 1600px; }
-.hero { padding: 22px 26px; border: 1px solid #29445a; border-radius: 18px;
-        background: linear-gradient(115deg, rgba(22,48,67,.96), rgba(12,22,35,.96)); }
-.hero-kicker { color:#6ee7c2; font-size:11px; letter-spacing:2px; font-weight:800; }
-.hero-title { color:#f4f8fb; font-size:32px; font-weight:800; margin:5px 0; }
-.hero-sub { color:#9eb2c3; font-size:13px; }
-.metric-card { background:#101e2c; border:1px solid #263c50; border-radius:13px; padding:15px; }
-.metric-label { color:#8da5b8; font-size:11px; text-transform:uppercase; letter-spacing:1px; }
-.metric-value { color:#f4f8fb; font-size:23px; font-weight:800; margin-top:5px; }
-.agent-card { background:#101e2c; border:1px solid #263c50; border-radius:12px; padding:13px; min-height:112px; }
-.agent-name { color:#eaf2f8; font-weight:800; font-size:13px; }
-.agent-detail { color:#94aabd; font-size:12px; margin-top:7px; }
-.small-note { color:#91a8ba; font-size:11px; }
-div[data-testid="stMetric"] { background:#101e2c; border:1px solid #263c50; padding:12px; border-radius:12px; }
-.stButton>button { border-radius:10px; font-weight:800; min-height:44px; }
-</style>
-""", unsafe_allow_html=True)
-
-
-def _get_secret(name):
-    try:
-        return st.secrets.get(name, os.getenv(name, ""))
-    except Exception:
-        return os.getenv(name, "")
-
-if "analysis_result" not in st.session_state:
-    st.session_state.analysis_result = None
+st.set_page_config(page_title="MacroPilot AI", page_icon="🧭", layout="wide")
+GOLD, UP, DOWN, INK, PANEL = "#E8B84A", "#35C9A5", "#FF6F61", "#07161C", "#0F252E"
+st.markdown(f"""<style>
+@import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;800&family=IBM+Plex+Sans:wght@400;600&display=swap');
+.stApp{{background:radial-gradient(circle at 80% -10%,#1b3a40,{INK} 55%);color:#E9F1EE;font-family:'IBM Plex Sans',sans-serif}}
+h1,h2,h3{{font-family:'Bricolage Grotesque',sans-serif!important}}
+[data-testid="stSidebar"]{{background:{PANEL}}}
+.call{{border-radius:24px 4px 24px 4px;padding:22px 28px;background:{PANEL};border-left:10px solid var(--c)}}
+.call b{{font:800 3.2rem 'Bricolage Grotesque';color:var(--c)}}
+.seat{{display:grid;grid-template-columns:70px 1fr 120px;gap:12px;align-items:center;padding:9px 0;border-bottom:1px solid #ffffff14}}
+.bar{{height:8px;background:#ffffff14;position:relative;border-radius:4px}} .bar i{{position:absolute;top:0;height:8px;border-radius:4px}}
+</style>""", unsafe_allow_html=True)
 
 with st.sidebar:
-    st.markdown("## ⚙️ Control Room")
-    st.caption("DATA • MODELS • RISK • EXECUTION")
-    groq_key = st.text_input(
-        "Groq API key", type="password",
-        value=_get_secret("GROQ_API_KEY"),
-        help="Use Streamlit secrets or Render environment variables in production.",
-    )
-    model_options = available_models()
-    selected_model = st.selectbox(
-        "Primary reasoning model",
-        model_options,
-        index=0,
-        help="Models and availability depend on your Groq account. The app falls back to other configured models when possible.",
-    )
-    st.divider()
-    st.markdown("### Market configuration")
-    instrument = st.selectbox("Instrument", [
-        "XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD",
-        "NZDUSD", "USDCHF", "XAGUSD", "WTI", "BRENT", "NATGAS",
-    ], index=0)
-    timeframe = st.selectbox("Timeframe", ["5m", "15m", "30m", "1h", "4h", "1d"], index=3)
-    period = st.selectbox("Historical window", ["5d", "1mo", "3mo", "6mo", "1y"], index=2)
-    st.divider()
-    st.markdown("### Risk parameters")
-    account_balance = st.number_input("Account balance (USD)", min_value=100.0, value=10000.0, step=500.0)
-    risk_pct = st.slider("Risk per trade (%)", 0.1, 2.0, 0.5, 0.1)
-    rr_target = st.select_slider("Minimum target R:R", options=[1.5, 2.0, 2.5, 3.0, 4.0], value=3.0)
-    st.caption("Live spread filtering is disabled because this data feed does not provide broker bid/ask quotes.")
-    st.divider()
-    st.markdown("### Optional data providers")
-    finnhub_key = st.text_input("Finnhub API key (news)", type="password", value=_get_secret("FINNHUB_API_KEY"))
-    fred_key = st.text_input("FRED API key (macro data)", type="password", value=_get_secret("FRED_API_KEY"))
-    st.caption("Optional keys improve data coverage. Never paste keys into source code or GitHub.")
+    st.header("Desk settings")
+    market = st.selectbox("Market", list(wf.MARKETS))
+    tf = st.selectbox("Entry timeframe", ["15m", "1h", "4h"], index=1)
+    cfg = dict(balance=st.number_input("Account balance (USD)", 100.0, value=10000.0),
+               risk=st.number_input("Risk per trade %", .1, 5.0, .5),
+               max_daily=st.number_input("Max daily loss %", .5, 10.0, 2.0),
+               daily_loss=st.number_input("Loss taken today %", 0.0, 20.0, 0.0),
+               rr=st.number_input("Reward to risk", 2.0, 6.0, 2.0),
+               max_open=3, open=st.number_input("Open positions", 0, 10, 0))
+    auto = st.toggle("Analyse each new candle", True)
+    go_btn = st.button("Run the desk", type="primary", use_container_width=True)
 
-symbol_map = {
-    "XAUUSD": "GC=F", "XAGUSD": "SI=F", "WTI": "CL=F", "BRENT": "BZ=F",
-    "NATGAS": "NG=F", "EURUSD": "EURUSD=X", "GBPUSD": "GBPUSD=X",
-    "USDJPY": "JPY=X", "AUDUSD": "AUDUSD=X", "USDCAD": "CAD=X",
-    "NZDUSD": "NZDUSD=X", "USDCHF": "CHF=X",
-}
-ticker = symbol_map[instrument]
+st.title("MacroPilot AI")
+st.caption("A multi-agent SMC and ICT desk for gold, oil and forex. Decision support only: it places no orders and no signal is guaranteed.")
+if not os.getenv("GROQ_API_KEY"):
+    st.error("Add GROQ_API_KEY in Render under Environment, then redeploy."); st.stop()
 
-st.markdown("""
-<div class="hero">
- <div class="hero-kicker">AURUM INTELLIGENCE • MULTI-AGENT MARKET LAB</div>
- <div class="hero-title">Institutional Trading Intelligence</div>
- <div class="hero-sub">Independent specialist agents • Quantitative validation • Evidence-led trade planning</div>
-</div>
-""", unsafe_allow_html=True)
-st.write("")
+key = (market, tf, tuple(cfg.values()), int(time.time() // (wf.TF_MIN[tf] * 60)))
+if go_btn or (auto and st.session_state.get("key") != key):
+    st.session_state.key = key
+    old = st.session_state.get("r")
+    if old and (old["market"], old["tf"]) != (market, tf):
+        del st.session_state["r"]
+    try:
+        with st.spinner("The agents are reading the market…"):
+            st.session_state.r = wf.run(market, tf, cfg)
+            st.session_state.setdefault("log", []).append({k: st.session_state.r[k] for k in ("time", "market", "tf", "verdict", "price")} | (st.session_state.r["plan"] or {}))
+    except Exception as e:
+        st.error(f"The run failed: {e}")
+r = st.session_state.get("r")
+if not r:
+    st.info("Choose a market, set your risk, then press Run the desk."); st.stop()
 
-col_a, col_b, col_c, col_d = st.columns(4)
-with col_a:
-    st.metric("Instrument", instrument)
-with col_b:
-    st.metric("Analysis timeframe", timeframe)
-with col_c:
-    st.metric("Risk per trade", f"{risk_pct:.1f}%")
-with col_d:
-    st.metric("Target R:R", f"1:{rr_target:g}")
+color = {"BUY": UP, "SELL": DOWN}.get(r["verdict"], GOLD)
+st.markdown(f'<div class="call" style="--c:{color}"><b>{r["verdict"]}</b><br>{r["market"]} on {r["tf"]}, price {r["price"]:.5g}, '
+            f'desk score {r["score"]:+.2f}<br><small>{r["source"]}, last candle {r["time"]}</small></div>', unsafe_allow_html=True)
+for g in r["gates"]:
+    st.warning(g)
+p = r["plan"]
+if p:
+    if r["verdict"] == "WAIT":
+        st.caption("Draft levels for study only. The desk has not approved this trade.")
+    for col, (label, key) in zip(st.columns(4), [(f"{p['order']} entry", "entry"), ("Stop loss", "sl"), ("Take profit 1", "tp1"), ("Take profit 2", "tp")]):
+        col.metric(label, f"{p[key]:.5g}")
+    st.write(f"Size {p['lots']} lots ({p['zone']} zone). If stopped: −{p['loss_usd']} USD. At final target: +{p['profit_usd']} USD. {p['protect']} Figures exclude spread and slippage.")
 
-left, right = st.columns([1.55, 1], gap="large")
-with left:
-    st.subheader("Market workspace")
-    st.caption(f"Market data symbol: {ticker} • Data provider: Yahoo Finance (may be delayed or incomplete)")
-    uploaded = st.file_uploader("Optional: upload your own OHLCV CSV", type=["csv"])
-    run_button = st.button("🚀 RUN INSTITUTIONAL ANALYSIS", type="primary", use_container_width=True)
-
-with right:
-    st.subheader("Agent deployment")
-    agents = [
-        ("01 · Technical Structure", "Trend, EMA, RSI, ATR, BOS / CHoCH"),
-        ("02 · SMC / ICT", "FVG, order-block candidates, liquidity sweeps"),
-        ("03 · Institutional Context", "Volume, range, positioning limitations"),
-        ("04 · Macro Fundamentals", "Rates, USD, macro drivers"),
-        ("05 · News & Sentiment", "Headlines and risk-on / risk-off context"),
-        ("06 · Reversal Specialist", "Exhaustion, failed breaks, reversal evidence"),
-        ("07 · Risk Manager", "Invalidation, stop, targets, sizing"),
-        ("08 · Data Validator", "Freshness, missing fields, evidence quality"),
-    ]
-    grid = st.columns(2)
-    for i, (name, detail) in enumerate(agents):
-        with grid[i % 2]:
-            st.markdown(f'<div class="agent-card"><div class="agent-name">{name}</div><div class="agent-detail">{detail}</div></div>', unsafe_allow_html=True)
-
-if run_button:
-    if not groq_key:
-        st.error("Add your Groq API key in the sidebar before running the AI workflow.")
-    else:
+st.subheader(f"Setup grade {r['grade']}: {sum(map(bool, r['checks'].values()))} of {len(r['checks'])} checks pass")
+left, right = st.columns([3, 2])
+left.markdown("\n".join(f"- {x}" for x in r["story"]))
+right.markdown("\n".join(f"- {'✅' if v else '❌'} {k}" for k, v in r["checks"].items()))
+chart, desk, intel, journal, radar = st.tabs(["Chart", "Agent desk", "News and test", "Monitor and journal", "Market radar"])
+with chart:
+    d = r["df"]
+    fig = go.Figure(go.Candlestick(x=d.index, open=d.open, high=d.high, low=d.low, close=d.close,
+                                   increasing_line_color=UP, decreasing_line_color=DOWN, name=r["market"]))
+    for z in r["zones"][-12:]:
+        fig.add_shape(type="rect", x0=max(z["start"], d.index[0]), x1=d.index[-1], y0=z["lo"], y1=z["hi"],
+                      fillcolor=UP if z["side"] == 1 else DOWN, opacity=.14, line_width=0,
+                      label=dict(text=z["kind"], textposition="top right", font=dict(size=10)))
+    for k in r["marks"]:
+        if k["x1"] >= d.index[0]:
+            fig.add_shape(type="line", x0=max(k["x0"], d.index[0]), x1=k["x1"], y0=k["level"], y1=k["level"],
+                          line=dict(color=UP if k["side"] == 1 else DOWN, dash="dot"),
+                          label=dict(text=k["label"], textposition="end", font=dict(size=11)))
+    fig.add_hline(y=r["eq"], line_color="#8aa", line_width=1, annotation_text="Equilibrium", annotation_position="bottom left")
+    for key, c in (("entry", GOLD), ("sl", DOWN), ("tp", UP)) if p else []:
+        fig.add_hline(y=p[key], line_color=c, line_dash="dash", annotation_text=key.upper())
+    fig.update_layout(height=560, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor=PANEL, font_color="#E9F1EE",
+                      xaxis_rangeslider_visible=False, margin=dict(l=0, r=0, t=10, b=0))
+    st.plotly_chart(fig, use_container_width=True)
+    st.caption("Shaded areas are untouched order blocks, fair value gaps, and supply or demand zones.")
+with desk:
+    for name, role, vote, weight, note in r["agents"]:
+        v = float(vote)
+        st.markdown(f'<div class="seat"><b>{name}</b><div>{role}<br><small>{html.escape(str(note))}</small></div>'
+                    f'<div class="bar"><i style="left:{50 + min(v, 0) * 50}%;width:{abs(v) * 50}%;background:{UP if v > 0 else DOWN}"></i></div></div>', unsafe_allow_html=True)
+    for x in r["reviews"]:
+        st.subheader(f"{x['agent']}: {x['verdict']}")
+        st.text(f"{x['reason']}\n({x['model']})")
+with intel:
+    st.subheader("Structure-entry test on recent candles")
+    b = r["backtest"]
+    for col, (k, v) in zip(st.columns(3), b.items()):
+        col.metric(k.replace("_", " "), v)
+    st.caption("A simplified check of BOS/CHoCH entries, not proof that the full system is profitable.")
+    st.subheader("High-impact events")
+    st.dataframe(pd.DataFrame(r["calendar"] or []), use_container_width=True)
+    st.subheader("Headlines")
+    for n in r["news"]:
+        st.text("• " + n)
+with journal:
+    @st.fragment(run_every=60)
+    def monitor():
         try:
-            with st.spinner("Loading market data and calculating quantitative features..."):
-                if uploaded is not None:
-                    raw = pd.read_csv(uploaded)
-                    raw.columns = [str(c).strip().lower() for c in raw.columns]
-                    required = {"open", "high", "low", "close"}
-                    if not required.issubset(raw.columns):
-                        raise ValueError("CSV must contain open, high, low and close columns. Volume is optional.")
-                    if "volume" not in raw.columns:
-                        raw["volume"] = 0
-                    if "datetime" in raw.columns:
-                        raw["datetime"] = pd.to_datetime(raw["datetime"], errors="coerce")
-                        raw = raw.set_index("datetime")
-                    elif "date" in raw.columns:
-                        raw["date"] = pd.to_datetime(raw["date"], errors="coerce")
-                        raw = raw.set_index("date")
-                    else:
-                        raw.index = pd.RangeIndex(len(raw), name="bar")
-                    df = raw[["open", "high", "low", "close", "volume"]].apply(pd.to_numeric, errors="coerce")
-                    df = df.replace([float("inf"), float("-inf")], pd.NA).dropna(subset=["open", "high", "low", "close"])
-                    df = df[(df["open"] > 0) & (df["high"] > 0) & (df["low"] > 0) & (df["close"] > 0)]
-                    df = df[df["high"] >= df["low"]]
-                    if isinstance(df.index, pd.DatetimeIndex):
-                        df = df[~df.index.isna()].sort_index()
-                    data_status = "USER UPLOAD • USER-SUPPLIED DATA"
-                else:
-                    df, data_status = fetch_market_data(ticker, timeframe, period)
-                if df is None or len(df) < 40:
-                    raise ValueError("Insufficient market history. Select a longer period/timeframe or upload at least 40 OHLCV rows.")
-                snapshot = analyse_market(df, instrument, timeframe)
-                news = get_market_news(instrument, finnhub_key)
-            with st.spinner("Specialist agents are independently analysing the market; supervisor is validating their findings..."):
-                agent_reports = run_multi_agent_workflow(
-                    groq_key=groq_key, model=selected_model, snapshot=snapshot,
-                    news=news, fred_key=fred_key,
-                )
-                plan = validate_and_build_trade_plan(
-                    snapshot=snapshot, agent_reports=agent_reports,
-                    balance=account_balance, risk_pct=risk_pct,
-                    rr_target=rr_target, instrument=instrument,
-                )
-                st.session_state.analysis_result = {
-                    "df": df, "snapshot": snapshot, "reports": agent_reports,
-                    "plan": plan, "news": news, "status": data_status,
-                    "instrument": instrument, "timeframe": timeframe,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-        except Exception as exc:
-            st.error(f"Analysis could not be completed: {exc}")
+            d, _ = wf.candles(r["market"], r["tf"])
+            now = float(d.close.iat[-1])
+            st.metric("Latest price", f"{now:.5g}", f"{now - r['price']:+.5g} since analysis")
+            if p and r["verdict"] != "WAIT":
+                s = 1 if r["verdict"] == "BUY" else -1
+                if (now - p["sl"]) * s <= 0: st.error("Price is beyond the stop.")
+                elif (now - p["tp1"]) * s >= 0: st.success("TP1 area reached. Check your fill, then protect the trade.")
+        except Exception as e:
+            st.warning(f"Price refresh failed: {e}")
+    monitor()
+    rows = st.session_state.get("log", [])
+    for row in rows:
+        if row["verdict"] != "WAIT" and row.get("result") not in ("Stopped", "Target hit"):
+            try: row["result"] = wf.outcome(row, wf.candles(row["market"], row["tf"])[0])
+            except Exception: row["result"] = "Unchecked"
+    log = pd.DataFrame(rows)
+    done = [x.get("result") for x in rows if x.get("result") in ("Stopped", "Target hit")]
+    if done:
+        st.metric("Closed signals that hit target", f"{done.count('Target hit')} of {len(done)}")
+    st.dataframe(log, use_container_width=True)
+    st.download_button("Download journal", log.to_csv(index=False), "journal.csv")
 
-result = st.session_state.analysis_result
-if result:
-    snap = result["snapshot"]
-    plan = result["plan"]
-    st.divider()
-    st.subheader("Market structure & price action")
-    chart = go.Figure(data=[go.Candlestick(
-        x=result["df"].index, open=result["df"]["open"], high=result["df"]["high"],
-        low=result["df"]["low"], close=result["df"]["close"], name=instrument
-    )])
-    chart.update_layout(
-        template="plotly_dark", height=470, margin=dict(l=10,r=10,t=25,b=10),
-        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(10,20,30,0.6)",
-        xaxis_rangeslider_visible=False, legend=dict(orientation="h"),
-    )
-    if snap.get("ema_20") is not None:
-        chart.add_trace(go.Scatter(x=result["df"].index, y=snap.get("ema20_series"), name="EMA 20", line=dict(width=1.5)))
-        chart.add_trace(go.Scatter(x=result["df"].index, y=snap.get("ema50_series"), name="EMA 50", line=dict(width=1.5)))
-    st.plotly_chart(chart, use_container_width=True)
-    st.caption(f"Source status: {result['status']} • Retrieved {result['timestamp']} • Yahoo Finance is not an exchange-grade execution feed.")
+with radar:
+    @st.cache_data(ttl=300, show_spinner="Scanning markets…")
+    def scan(t): return wf.scan(t)
+    st.dataframe(pd.DataFrame(scan(tf)), use_container_width=True, hide_index=True)
 
-    st.subheader("Supervisor decision")
-    decision = plan.get("decision", "WAIT")
-    badge_color = "🟢" if decision == "BUY" else ("🔴" if decision == "SELL" else "🟡")
-    st.markdown(f"### {badge_color} {decision}")
-    st.write(plan.get("summary", "No validated trade setup."))
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Reference price", f"{snap.get('last_close', 0):,.5f}")
-    m2.metric("Entry", _fmt(plan.get("entry")))
-    m3.metric("Stop loss", _fmt(plan.get("stop_loss")))
-    m4.metric("Take profit", _fmt(plan.get("take_profit")))
-    m5, m6, m7, m8 = st.columns(4)
-    m5.metric("Risk / trade", f"${plan.get('risk_amount', 0):,.2f}")
-    m6.metric("Position size", "Broker specs needed")
-    m7.metric("Planned R:R", plan.get("rr", "—"))
-    m8.metric("Confidence", f"{plan.get('confidence', 0)} / 100")
-    votes = plan.get("agent_votes", {})
-    st.caption(f"Independent directional votes: {votes.get('bullish', 0)} bullish / {votes.get('bearish', 0)} bearish • Quality reports: {votes.get('available_quality_reports', 0)}")
-    st.info(f"**Invalidation:** {plan.get('invalidation', 'Not established')}  \n**Execution status:** {plan.get('execution_status', 'RESEARCH ONLY')}  \n**Position sizing:** {plan.get('position_size', 'Not calculated')}")
-    if plan.get("warnings"):
-        with st.expander("Risk and data warnings", expanded=True):
-            for warning in plan["warnings"]:
-                st.warning(warning)
+if auto:
+    @st.fragment(run_every=60)
+    def watch():
+        if int(time.time() // (wf.TF_MIN[tf] * 60)) != st.session_state.key[-1]:
+            st.rerun()
+    watch()
 
-    st.subheader("Independent agent findings")
-    reports = result["reports"]
-    for key, report in reports.items():
-        with st.expander(report.get("agent", key), expanded=(key == "supervisor")):
-            st.markdown(report.get("analysis", "No report returned."))
-            if report.get("bias"):
-                st.caption(f"Agent bias: {report['bias']} • Evidence quality: {report.get('evidence_quality', 'Unrated')}")
-            if report.get("limitations"):
-                st.caption("Limitations: " + str(report["limitations"]))
-
-    with st.expander("Quantitative diagnostics"):
-        clean = {k: v for k, v in snap.items() if not k.endswith("_series")}
-        st.json(clean)
-    with st.expander("News headlines"):
-        if result["news"]:
-            for item in result["news"]:
-                st.markdown(f"- **{item.get('headline','Headline unavailable')}** — {item.get('source','Unknown source')}")
-        else:
-            st.caption("No news provider data available. News analysis is limited.")
-    st.download_button(
-        "⬇️ Download complete analysis (JSON)",
-        data=json.dumps({"snapshot": {k:v for k,v in snap.items() if not k.endswith("_series")},
-                         "reports": reports, "plan": plan, "news": result["news"]}, indent=2, default=str),
-        file_name=f"{result['instrument']}_trading_analysis.json",
-        mime="application/json",
-    )
-
-st.divider()
-st.markdown("""
-<div class="small-note">
-RESEARCH / DECISION SUPPORT ONLY — No broker connection, live order execution, or guaranteed signal accuracy.
-Yahoo Finance data can be delayed, revised, sparse, or unavailable for some instruments and intervals.
-SMC / ICT labels are algorithmic approximations, not verified institutional order-flow data.
-Validate spreads, contract specifications, tick values, slippage, and position size with your broker before any trade.
-</div>
-""", unsafe_allow_html=True)
-
+st.subheader("Ask the head of desk")
+audio = st.audio_input("Speak your question")
+q = st.chat_input("Or type it")
+try:
+    if audio and audio.file_id != st.session_state.get("heard"):
+        st.session_state.heard = audio.file_id
+        q = q or wf.client().audio.transcriptions.create(model="whisper-large-v3-turbo", file=("q.wav", audio.getvalue())).text
+    if q:
+        ctx = {k: r[k] for k in ("market", "tf", "price", "verdict", "plan", "gates", "reviews")}
+        a, _ = wf.ask(["openai/gpt-oss-20b", "openai/gpt-oss-120b"], "Answer the trader from this report only. Return key answer.", {"question": q, "report": ctx})
+        st.session_state.qa = (q, a.get("answer", ""))
+except Exception as e:
+    st.error(f"The desk could not answer: {e}")
+if "qa" in st.session_state:
+    st.text(f"You: {st.session_state.qa[0]}\nDesk: {st.session_state.qa[1]}")
