@@ -1,8 +1,17 @@
-streamlit>=1.40,<2
-pandas>=2.1
-numpy>=1.26
-plotly>=5.20
-requests>=2.31
-yfinance>=0.2.60
-groq>=0.30,<2
-MetaTrader5; sys_platform == "win32"
+# MacroPilot AI — Multi-Agent Institutional Trading Intelligence Platform
+# Render Deployment Note: MetaTrader5 is Windows-only and cannot be installed on Linux containers (Render).
+# Install MetaTrader5 locally on Windows only if connecting to an MT5 demo terminal:
+#   pip install MetaTrader5
+
+streamlit>=1.38.0
+groq>=0.13.0
+pandas>=2.2.0
+numpy>=1.26.0
+plotly>=5.24.0
+pydantic>=2.8.0
+yfinance>=0.2.43
+requests>=2.32.0
+beautifulsoup4>=4.12.3
+lxml>=5.3.0
+python-dotenv>=1.0.1
+scipy>=1.14.0
