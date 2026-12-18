@@ -6,10 +6,14 @@ Deployment: Streamlit on Render (GitHub source) | AI: Groq API (openai/gpt-oss-1
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict
 
-import numpy as np
+# Ensure local sibling modules always resolve on Render/Linux
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -60,14 +64,10 @@ st.markdown(
 
 :root {
     --bg-main: #070b12;
-    --bg-panel: #0e1522;
     --bg-card: #121b2b;
-    --border-subtle: rgba(212, 175, 55, 0.22);
+    --border-subtle: rgba(212, 175, 55, 0.24);
     --gold: #d4af37;
     --gold-soft: #f0d77d;
-    --emerald: #10b981;
-    --crimson: #ef4444;
-    --amber: #f59e0b;
     --text-primary: #f1f5f9;
     --text-muted: #94a3b8;
 }
@@ -91,19 +91,8 @@ section[data-testid="stSidebar"] {
     margin-bottom: 14px;
 }
 
-.mp-title {
-    font-size: 1.55rem;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-    color: var(--gold-soft);
-    margin: 0;
-}
-
-.mp-subtitle {
-    font-size: 0.85rem;
-    color: var(--text-muted);
-    margin-top: 4px;
-}
+.mp-title { font-size: 1.55rem; font-weight: 700; letter-spacing: -0.02em; color: var(--gold-soft); margin: 0; }
+.mp-subtitle { font-size: 0.85rem; color: var(--text-muted); margin-top: 4px; }
 
 .mp-kpi {
     background: var(--bg-card);
@@ -112,21 +101,8 @@ section[data-testid="stSidebar"] {
     padding: 12px 14px;
     height: 100%;
 }
-
-.mp-kpi-label {
-    font-size: 0.70rem;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--text-muted);
-}
-
-.mp-kpi-val {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 1.22rem;
-    font-weight: 700;
-    color: var(--text-primary);
-    margin-top: 4px;
-}
+.mp-kpi-label { font-size: 0.70rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-muted); }
+.mp-kpi-val { font-family: 'JetBrains Mono', monospace; font-size: 1.18rem; font-weight: 700; color: var(--text-primary); margin-top: 4px; }
 
 .mp-badge {
     display: inline-block;
@@ -151,23 +127,15 @@ section[data-testid="stSidebar"] {
     padding: 18px 20px;
     margin-bottom: 14px;
 }
-
-.mp-agent-card {
-    background: #0f1727;
-    border: 1px solid rgba(148, 163, 184, 0.16);
-    border-radius: 10px;
-    padding: 12px 14px;
-    margin-bottom: 10px;
-}
-
-div[data-testid="stTabs"] button {
-    font-weight: 600;
-    font-size: 0.86rem;
-}
+div[data-testid="stTabs"] button { font-weight: 600; font-size: 0.86rem; }
 </style>
 """,
     unsafe_allow_html=True,
 )
+
+
+def _clean_status(val: Any) -> str:
+    return str(val or "UNAVAILABLE").replace("DataStatus.", "").upper()
 
 
 def _badge_html(label: str, kind: str = "muted") -> str:
@@ -175,7 +143,7 @@ def _badge_html(label: str, kind: str = "muted") -> str:
 
 
 def _status_kind(status: str) -> str:
-    s = status.upper()
+    s = _clean_status(status)
     if s in ("LIVE", "BUY", "BULLISH", "BULLISH_GOLD", "OK"):
         return "buy"
     if s in ("SELL", "BEARISH", "BEARISH_GOLD", "ERROR"):
@@ -186,16 +154,12 @@ def _status_kind(status: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Sidebar Controls & Credentials (No Hardcoded Secrets)
+# Sidebar Controls
 # ---------------------------------------------------------------------------
 
 with st.sidebar:
     st.markdown("### 🟡 MacroPilot AI Controls")
-    instrument_key = st.selectbox(
-        "Primary Instrument",
-        options=list(INSTRUMENT_MAP.keys()),
-        index=0,
-    )
+    instrument_key = st.selectbox("Primary Instrument", options=list(INSTRUMENT_MAP.keys()), index=0)
     col_tf1, col_tf2 = st.columns(2)
     with col_tf1:
         ltf = st.selectbox("Execution TF", list(TIMEFRAME_CONFIG.keys()), index=1)  # 1h
@@ -216,25 +180,12 @@ with st.sidebar:
     st.markdown("---")
     st.markdown("#### Groq AI Configuration")
     env_groq = get_secret("GROQ_API_KEY")
-    user_groq_key = st.text_input(
-        "Groq API Key (optional override)",
-        value="",
-        type="password",
-        help="Store permanently in Render Env Vars or Streamlit Secrets as GROQ_API_KEY.",
-    )
-    groq_status_txt = "Configured (Env/Secret)" if env_groq else ("Session Override" if user_groq_key else "Missing (Deterministic Mode)")
+    user_groq_key = st.text_input("Groq API Key (optional override)", value="", type="password")
+    groq_status_txt = "Configured (Env/Secret)" if env_groq else ("Session Override" if user_groq_key else "Missing (Quant Engine Mode)")
     st.caption(f"GROQ_API_KEY: **{groq_status_txt}**")
 
-    primary_model = st.selectbox(
-        "Primary Supervisor Model",
-        [DEFAULT_PRIMARY_MODEL, "openai/gpt-oss-20b", "llama-3.3-70b-versatile"],
-        index=0,
-    )
-    fallback_model = st.selectbox(
-        "Fast Worker / Fallback Model",
-        [DEFAULT_FALLBACK_MODEL, DEFAULT_PRIMARY_MODEL, "llama-3.1-8b-instant"],
-        index=0,
-    )
+    primary_model = st.selectbox("Primary Supervisor Model", [DEFAULT_PRIMARY_MODEL, "openai/gpt-oss-20b", "llama-3.3-70b-versatile"], index=0)
+    fallback_model = st.selectbox("Fast Desk / Fallback Model", [DEFAULT_FALLBACK_MODEL, DEFAULT_PRIMARY_MODEL, "llama-3.1-8b-instant"], index=0)
 
     st.markdown("---")
     account_balance = st.number_input("Demo Account Balance ($)", min_value=100.0, value=10000.0, step=500.0)
@@ -242,7 +193,7 @@ with st.sidebar:
 
     mt5_stat = get_mt5_connection_status()
     st.markdown("#### Execution Bridge")
-    st.caption(f"MT5 Mode: **{mt5_stat['mode']}** — {mt5_stat['message']}")
+    st.caption(f"MT5 Mode: **{mt5_stat['mode']}**")
 
     if st.button("🔄 Refresh All Market Data", use_container_width=True):
         st.cache_data.clear()
@@ -267,7 +218,6 @@ with st.spinner("Loading verified market feeds & quantitative structure..."):
     gex_bundle = fetch_gold_options_gex()
     inter_bundle = compute_intermarket_matrix()
 
-# Baseline risk preview from ATR
 atr_now = (smc_ltf.get("indicators") or {}).get("ATR14") or (snap_ltf.last_price * 0.005 if snap_ltf.last_price else 1.0)
 base_dir = "SELL" if smc_htf.get("bias") == "BEARISH" else "BUY"
 if snap_ltf.last_price:
@@ -284,7 +234,7 @@ if snap_ltf.last_price:
         direction=base_dir,
     )
 else:
-    risk_preview = {"valid": False, "reason": "No live/delayed price available"}
+    risk_preview = {"valid": False, "account_balance_usd": account_balance, "risk_pct": risk_pct}
 
 
 # ---------------------------------------------------------------------------
@@ -298,11 +248,12 @@ st.markdown(
   <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
     <div>
       <div class="mp-title">MacroPilot AI · Institutional Trading Terminal</div>
-      <div class="mp-subtitle">12-Agent Multi-Asset Intelligence · Primary: XAUUSD · Groq ({primary_model}) · Evidence-Gated WAIT Protocol</div>
+      <div class="mp-subtitle">12-Agent Trend Bias + SMC Engine · Primary: XAUUSD · Groq ({primary_model}) · Resilient Multi-Source Macro</div>
     </div>
     <div>
-      {_badge_html(prov_ltf.status.value, _status_kind(prov_ltf.status.value))}
+      {_badge_html(_clean_status(prov_ltf.status.value), _status_kind(prov_ltf.status.value))}
       {_badge_html(prov_ltf.market_type, "gold")}
+      {_badge_html(f"MACRO {macro_bundle.get('available_series', 0)}/6", "buy" if macro_bundle.get("available_series", 0) >= 4 else "wait")}
       {_badge_html("DEMO ONLY", "wait")}
       {_badge_html(utc_now_str, "muted")}
     </div>
@@ -327,19 +278,16 @@ with k3:
     st.markdown(f'<div class="mp-kpi"><div class="mp-kpi-label">LTF Structure ({ltf})</div><div class="mp-kpi-val">{_badge_html(lb, _status_kind(lb))}</div><div style="font-size:0.74rem;color:#94a3b8;">Zone: {(smc_ltf.get("dealing_range") or {}).get("zone", "N/A")}</div></div>', unsafe_allow_html=True)
 with k4:
     mb = macro_bundle.get("gold_macro_bias", "UNAVAILABLE")
-    st.markdown(f'<div class="mp-kpi"><div class="mp-kpi-label">FRED Macro Bias</div><div class="mp-kpi-val">{_badge_html(mb.replace("_GOLD", ""), _status_kind(mb))}</div><div style="font-size:0.74rem;color:#94a3b8;">Score: {macro_bundle.get("gold_macro_score", 0):+d}/100</div></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="mp-kpi"><div class="mp-kpi-label">Macro Yield Bias</div><div class="mp-kpi-val">{_badge_html(mb.replace("_GOLD", ""), _status_kind(mb))}</div><div style="font-size:0.74rem;color:#94a3b8;">Score: {macro_bundle.get("gold_macro_score", 0):+d}/100</div></div>', unsafe_allow_html=True)
 with k5:
     dfii = (macro_bundle.get("series") or {}).get("DFII10", {})
     ry_val = f"{dfii.get('latest'):.2f}%" if dfii.get("latest") is not None else "N/A"
     ry_d = f"{dfii.get('delta'):+.2f}%" if dfii.get("delta") is not None else ""
-    st.markdown(f'<div class="mp-kpi"><div class="mp-kpi-label">US 10Y Real Yield</div><div class="mp-kpi-val">{ry_val}</div><div style="font-size:0.74rem;color:#94a3b8;">Δ {ry_d} (DFII10)</div></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="mp-kpi"><div class="mp-kpi-label">US 10Y Real Yield</div><div class="mp-kpi-val">{ry_val}</div><div style="font-size:0.74rem;color:#94a3b8;">Δ {ry_d}</div></div>', unsafe_allow_html=True)
 with k6:
     cot_latest = cot_bundle.get("latest") or {}
     cot_net = f"{cot_latest.get('spec_net', 0):+,}" if cot_latest else "N/A"
     st.markdown(f'<div class="mp-kpi"><div class="mp-kpi-label">CFTC COT Spec Net</div><div class="mp-kpi-val">{cot_net}</div><div style="font-size:0.74rem;color:#94a3b8;">Weekly {cot_latest.get("report_date", "N/A")}</div></div>', unsafe_allow_html=True)
-
-if prov_ltf.notes:
-    st.caption(f"ℹ️ **Instrument Note:** {prov_ltf.notes}")
 
 
 # ---------------------------------------------------------------------------
@@ -348,10 +296,7 @@ if prov_ltf.notes:
 
 def build_smc_plotly_chart(df: pd.DataFrame, smc: Dict[str, Any], vp: Dict[str, Any], title: str) -> go.Figure:
     fig = make_subplots(
-        rows=3,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.03,
+        rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.03,
         row_heights=[0.66, 0.17, 0.17],
         subplot_titles=(title, "RSI (14)", "MACD (12, 26, 9)"),
     )
@@ -362,116 +307,49 @@ def build_smc_plotly_chart(df: pd.DataFrame, smc: Dict[str, Any], vp: Dict[str, 
     plot_df = df.tail(140)
     fig.add_trace(
         go.Candlestick(
-            x=plot_df.index,
-            open=plot_df["Open"],
-            high=plot_df["High"],
-            low=plot_df["Low"],
-            close=plot_df["Close"],
-            name="OHLC",
-            increasing_line_color="#10b981",
-            decreasing_line_color="#ef4444",
+            x=plot_df.index, open=plot_df["Open"], high=plot_df["High"], low=plot_df["Low"], close=plot_df["Close"],
+            name="OHLC", increasing_line_color="#10b981", decreasing_line_color="#ef4444",
         ),
-        row=1,
-        col=1,
+        row=1, col=1,
     )
 
     if show_ema:
         for col_name, color in [("EMA20", "#38bdf8"), ("EMA50", "#f59e0b"), ("EMA200", "#c084fc")]:
             if col_name in plot_df.columns:
-                fig.add_trace(
-                    go.Scatter(x=plot_df.index, y=plot_df[col_name], mode="lines", name=col_name, line=dict(width=1.4, color=color)),
-                    row=1,
-                    col=1,
-                )
+                fig.add_trace(go.Scatter(x=plot_df.index, y=plot_df[col_name], mode="lines", name=col_name, line=dict(width=1.4, color=color)), row=1, col=1)
 
     if show_vwap and "VWAP" in plot_df.columns and plot_df["VWAP"].notna().any():
-        fig.add_trace(
-            go.Scatter(x=plot_df.index, y=plot_df["VWAP"], mode="lines", name="VWAP", line=dict(width=1.5, color="#f0d77d", dash="dot")),
-            row=1,
-            col=1,
-        )
+        fig.add_trace(go.Scatter(x=plot_df.index, y=plot_df["VWAP"], mode="lines", name="VWAP", line=dict(width=1.5, color="#f0d77d", dash="dot")), row=1, col=1)
 
-    # Fair Value Gaps
     if show_fvg:
         for fvg in smc.get("fvgs", [])[-6:]:
             color = "rgba(16, 185, 129, 0.14)" if fvg["type"] == "BULL_FVG" else "rgba(239, 68, 68, 0.14)"
             border = "rgba(16, 185, 129, 0.45)" if fvg["type"] == "BULL_FVG" else "rgba(239, 68, 68, 0.45)"
-            fig.add_shape(
-                type="rect",
-                x0=fvg["start_time"],
-                x1=plot_df.index[-1],
-                y0=fvg["bottom"],
-                y1=fvg["top"],
-                fillcolor=color,
-                line=dict(color=border, width=1),
-                row=1,
-                col=1,
-            )
+            fig.add_shape(type="rect", x0=fvg["start_time"], x1=plot_df.index[-1], y0=fvg["bottom"], y1=fvg["top"], fillcolor=color, line=dict(color=border, width=1), row=1, col=1)
 
-    # Order Blocks
     if show_ob:
         for ob in smc.get("order_blocks", [])[-5:]:
             is_bull = "BULL" in ob["type"]
-            fig.add_shape(
-                type="rect",
-                x0=ob["time"],
-                x1=plot_df.index[-1],
-                y0=ob["bottom"],
-                y1=ob["top"],
-                fillcolor="rgba(56, 189, 248, 0.10)" if is_bull else "rgba(245, 158, 11, 0.10)",
-                line=dict(color="#38bdf8" if is_bull else "#f59e0b", width=1, dash="dash"),
-                row=1,
-                col=1,
-            )
+            fig.add_shape(type="rect", x0=ob["time"], x1=plot_df.index[-1], y0=ob["bottom"], y1=ob["top"], fillcolor="rgba(56, 189, 248, 0.10)" if is_bull else "rgba(245, 158, 11, 0.10)", line=dict(color="#38bdf8" if is_bull else "#f59e0b", width=1, dash="dash"), row=1, col=1)
 
-    # BOS / CHoCH markers
     if show_bos and smc.get("structure_events"):
         evts = [e for e in smc["structure_events"] if e["time"] >= plot_df.index[0]]
         if evts:
-            fig.add_trace(
-                go.Scatter(
-                    x=[e["time"] for e in evts],
-                    y=[e["price"] for e in evts],
-                    mode="markers+text",
-                    text=[e["label"] for e in evts],
-                    textposition="top center",
-                    textfont=dict(size=9, color="#f0d77d"),
-                    marker=dict(symbol="diamond", size=7, color="#d4af37"),
-                    name="BOS/CHoCH",
-                ),
-                row=1,
-                col=1,
-            )
+            fig.add_trace(go.Scatter(x=[e["time"] for e in evts], y=[e["price"] for e in evts], mode="markers+text", text=[e["label"] for e in evts], textposition="top center", textfont=dict(size=9, color="#f0d77d"), marker=dict(symbol="diamond", size=7, color="#d4af37"), name="BOS/CHoCH"), row=1, col=1)
 
-    # Liquidity Sweeps
     if show_sweeps and smc.get("sweeps"):
         sw = [s for s in smc["sweeps"] if s["time"] >= plot_df.index[0]]
         if sw:
-            fig.add_trace(
-                go.Scatter(
-                    x=[s["time"] for s in sw],
-                    y=[s["price"] for s in sw],
-                    mode="markers",
-                    marker=dict(symbol="x", size=8, color="#fb7185"),
-                    text=[s["label"] for s in sw],
-                    name="Liquidity Sweep",
-                ),
-                row=1,
-                col=1,
-            )
+            fig.add_trace(go.Scatter(x=[s["time"] for s in sw], y=[s["price"] for s in sw], mode="markers", marker=dict(symbol="x", size=8, color="#fb7185"), text=[s["label"] for s in sw], name="Liquidity Sweep"), row=1, col=1)
 
-    # POC / VAH / VAL
     if show_vp_lines and vp.get("poc"):
         fig.add_hline(y=vp["poc"], line_dash="solid", line_color="#d4af37", line_width=1.2, annotation_text="POC", row=1, col=1)
         fig.add_hline(y=vp["vah"], line_dash="dot", line_color="#94a3b8", line_width=1.0, annotation_text="VAH", row=1, col=1)
         fig.add_hline(y=vp["val"], line_dash="dot", line_color="#94a3b8", line_width=1.0, annotation_text="VAL", row=1, col=1)
 
-    # Equilibrium
     if show_eq and (smc.get("dealing_range") or {}).get("equilibrium"):
-        eq_val = smc["dealing_range"]["equilibrium"]
-        fig.add_hline(y=eq_val, line_dash="dashdot", line_color="rgba(192,132,252,0.55)", line_width=1.0, annotation_text="EQ 50%", row=1, col=1)
+        fig.add_hline(y=smc["dealing_range"]["equilibrium"], line_dash="dashdot", line_color="rgba(192,132,252,0.55)", line_width=1.0, annotation_text="EQ 50%", row=1, col=1)
 
-    # RSI & MACD
     if "RSI14" in plot_df.columns:
         fig.add_trace(go.Scatter(x=plot_df.index, y=plot_df["RSI14"], mode="lines", name="RSI14", line=dict(color="#38bdf8", width=1.4)), row=2, col=1)
         fig.add_hline(y=70, line_dash="dot", line_color="rgba(239,68,68,0.5)", row=2, col=1)
@@ -484,12 +362,8 @@ def build_smc_plotly_chart(df: pd.DataFrame, smc: Dict[str, Any], vp: Dict[str, 
         fig.add_trace(go.Scatter(x=plot_df.index, y=plot_df["MACD_SIGNAL"], mode="lines", name="Signal", line=dict(color="#94a3b8", width=1.1)), row=3, col=1)
 
     fig.update_layout(
-        template="plotly_dark",
-        height=740,
-        margin=dict(l=12, r=12, t=36, b=16),
-        paper_bgcolor="#0b101b",
-        plot_bgcolor="#0b101b",
-        xaxis_rangeslider_visible=False,
+        template="plotly_dark", height=740, margin=dict(l=12, r=12, t=36, b=16),
+        paper_bgcolor="#0b101b", plot_bgcolor="#0b101b", xaxis_rangeslider_visible=False,
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, font=dict(size=10)),
     )
     fig.update_xaxes(showgrid=True, gridcolor="rgba(148,163,184,0.08)")
@@ -515,8 +389,7 @@ tab_chart, tab_agents, tab_macro, tab_orderflow, tab_news, tab_risk, tab_registr
 
 # --- TAB 1: CHART TERMINAL ---
 with tab_chart:
-    smc_df = smc_ltf.get("df", df_ltf)
-    fig = build_smc_plotly_chart(smc_df, smc_ltf, vp_ltf, f"{instrument_key} — {ltf} Institutional SMC/ICT View")
+    fig = build_smc_plotly_chart(smc_ltf.get("df", df_ltf), smc_ltf, vp_ltf, f"{instrument_key} — {ltf} Institutional SMC/ICT View")
     st.plotly_chart(fig, use_container_width=True)
 
     c1, c2, c3, c4 = st.columns(4)
@@ -550,24 +423,18 @@ with tab_chart:
 
 # --- TAB 2: 12-AGENT SUPERVISOR ---
 with tab_agents:
-    st.markdown("### Multi-Agent Institutional Analysis & CTO Trade Ticket")
+    st.markdown("### Multi-Agent Trend Bias, Confluence & Trade Execution Ticket")
     st.caption(
-        "Each of the 11 specialist agents analyzes its verified data silo independently, followed by Agent 12 (Chief Trading Officer / Supervisor). "
-        "If data is missing, stale, or contradictory, the Supervisor enforces a **WAIT** recommendation."
+        "Combines objective **Trend Bias + SMC/ICT + Macro Yields + Intermarket + COT** scoring with batched Groq reasoning "
+        "(3 fast API calls instead of 12 to avoid rate limits). Always produces concrete Entry Zone, SL, TP1–TP3, and R:R when price data exists."
     )
 
     voice_ctx = st.session_state.get("whisper_transcript", "")
     if voice_ctx:
         st.info(f"🎙️ Active Voice Briefing Context attached: {voice_ctx[:220]}")
 
-    run_btn = st.button("🚀 Run 12-Agent Institutional Analysis", type="primary", use_container_width=True)
-
-    if run_btn:
+    if st.button("🚀 Run 12-Agent Institutional Analysis", type="primary", use_container_width=True):
         prog_bar = st.progress(0.0, text="Initializing multi-agent desk...")
-
-        def _upd(pct: float, msg: str) -> None:
-            prog_bar.progress(min(max(pct, 0.0), 1.0), text=msg)
-
         context_pack = {
             "snapshot": snap_ltf.model_dump(),
             "smc_htf": {k: v for k, v in smc_htf.items() if k != "df"},
@@ -584,14 +451,13 @@ with tab_agents:
             "intermarket": {k: v for k, v in inter_bundle.items() if k != "matrix"},
             "risk_preview": risk_preview,
         }
-
         decision = run_multi_agent_analysis(
             context=context_pack,
             api_key_override=user_groq_key,
             primary_model=primary_model,
             fallback_model=fallback_model,
             voice_note_context=voice_ctx,
-            progress_callback=_upd,
+            progress_callback=lambda p, m: prog_bar.progress(min(max(p, 0.0), 1.0), text=m),
         )
         prog_bar.empty()
         st.session_state["last_decision"] = decision
@@ -608,7 +474,7 @@ with tab_agents:
       <div style="font-size:1.55rem;font-weight:700;margin-top:2px;">{_badge_html(dec.recommendation, rec_kind)} {dec.instrument}</div>
     </div>
     <div style="text-align:right;">
-      <div style="font-family:JetBrains Mono,monospace;font-size:1.15rem;font-weight:700;color:#f0d77d;">Confidence: {dec.confidence_pct}%</div>
+      <div style="font-family:JetBrains Mono,monospace;font-size:1.15rem;font-weight:700;color:#f0d77d;">Confluence: {dec.confluence_score:+d}/100 · Conf: {dec.confidence_pct}%</div>
       <div style="font-size:0.74rem;color:#94a3b8;">Model: {dec.model_used} · {dec.timestamp_utc}</div>
     </div>
   </div>
@@ -619,18 +485,33 @@ with tab_agents:
             unsafe_allow_html=True,
         )
 
-        t1, t2, t3, t4, t5 = st.columns(5)
+        # Clean non-truncated metrics
+        t1, t2, t3, t4, t5, t6 = st.columns(6)
         t1.metric("Entry Zone", dec.entry_zone)
         t2.metric("Stop Loss", f"{dec.stop_loss:.2f}" if dec.stop_loss else "N/A")
         t3.metric("TP1", f"{dec.take_profit_1:.2f}" if dec.take_profit_1 else "N/A")
-        t4.metric("TP2 / TP3", f"{dec.take_profit_2 or '—'} / {dec.take_profit_3 or '—'}")
-        t5.metric("Risk / Reward", dec.risk_reward_ratio)
+        t4.metric("TP2", f"{dec.take_profit_2:.2f}" if dec.take_profit_2 else "N/A")
+        t5.metric("TP3", f"{dec.take_profit_3:.2f}" if dec.take_profit_3 else "N/A")
+        t6.metric("Risk / Reward", dec.risk_reward_ratio)
+
+        # Confluence Pillar Breakdown Chart
+        if dec.pillar_scores:
+            p_names = list(dec.pillar_scores.keys())
+            p_vals = list(dec.pillar_scores.values())
+            p_colors = ["#10b981" if v > 0 else "#ef4444" if v < 0 else "#64748b" for v in p_vals]
+            fig_p = go.Figure(go.Bar(x=p_vals, y=p_names, orientation="h", marker_color=p_colors, text=[f"{v:+d}" for v in p_vals], textposition="outside"))
+            fig_p.update_layout(template="plotly_dark", height=230, margin=dict(l=10, r=28, t=28, b=10), title="Confluence Pillar Contributions", paper_bgcolor="#0b101b", plot_bgcolor="#0b101b", xaxis=dict(range=[-35, 35]))
+            st.plotly_chart(fig_p, use_container_width=True)
 
         sc1, sc2 = st.columns(2)
         with sc1:
             st.success(f"**Bullish Scenario:** {dec.bullish_scenario}")
         with sc2:
             st.error(f"**Bearish Scenario:** {dec.bearish_scenario}")
+
+        if dec.trade_plan_meta and dec.trade_plan_meta.get("mt5_demo_order_preview"):
+            with st.expander("MT5 Demo Order Preview (Ready for Local Demo Bridge)", expanded=False):
+                st.json(dec.trade_plan_meta["mt5_demo_order_preview"])
 
         with st.expander("Full 19-Point Institutional Assessment Breakdown", expanded=False):
             st.write(f"- **Data Status:** {dec.data_status_summary}")
@@ -647,7 +528,7 @@ with tab_agents:
 
         st.markdown("#### Independent Specialist Agent Outputs (Agents 1–11)")
         for ag in dec.agent_reports:
-            with st.expander(f"Agent {ag.agent_id}: {ag.agent_name} — [{ag.stance}] · Conf {ag.confidence_pct}% · Data: {ag.data_status}"):
+            with st.expander(f"Agent {ag.agent_id}: {ag.agent_name} — [{ag.stance}] · Conf {ag.confidence_pct}% · Data: {_clean_status(ag.data_status)}"):
                 st.caption(f"Role: {ag.role} | Model: `{ag.model_used}`")
                 st.write(ag.raw_summary)
                 if ag.key_findings:
@@ -659,18 +540,18 @@ with tab_agents:
                     for g_item in ag.risks_or_gaps:
                         st.write(f"- ⚠️ {g_item}")
     else:
-        st.info("Click **Run 12-Agent Institutional Analysis** above to execute all specialist agents and synthesize a Supervisor decision.")
+        st.info("Click **Run 12-Agent Institutional Analysis** above to generate your Trend Bias, SMC confluence chart, and executable Entry/SL/TP ladder.")
 
 # --- TAB 3: MACRO & INTERMARKET ---
 with tab_macro:
-    st.markdown("### Official Macroeconomic Series (FRED + US Treasury Fiscal Data)")
+    st.markdown("### Official Macroeconomic Series (FRED → US Treasury CSV → yfinance Fallback)")
     m_cols = st.columns(3)
     for idx, (sid, sdata) in enumerate(macro_bundle["series"].items()):
         with m_cols[idx % 3]:
             val = f"{sdata['latest']:.3f}" if sdata["latest"] is not None else "UNAVAILABLE"
             dlt = f"{sdata['delta']:+.3f}" if sdata["delta"] is not None else None
             st.metric(f"{sid} — {sdata['name']}", val, delta=dlt)
-            st.caption(f"Status: {sdata['provenance'].get('status')} | Date: {sdata['provenance'].get('data_timestamp')} | Source: {sdata['provenance'].get('source_name')}")
+            st.caption(f"Status: {_clean_status(sdata['provenance'].get('status'))} | Date: {sdata['provenance'].get('data_timestamp')} | Source: {sdata['provenance'].get('source_name')}")
 
     if macro_bundle.get("drivers"):
         st.markdown("**Quantitative Macro Drivers for Gold:**")
@@ -685,18 +566,7 @@ with tab_macro:
     st.markdown("### Intermarket Rolling Return Correlations")
     mat = inter_bundle.get("matrix", pd.DataFrame())
     if not mat.empty:
-        fig_hm = go.Figure(
-            data=go.Heatmap(
-                z=mat.values,
-                x=list(mat.columns),
-                y=list(mat.index),
-                zmin=-1,
-                zmax=1,
-                colorscale="RdYlGn",
-                text=mat.values,
-                texttemplate="%{text:.2f}",
-            )
-        )
+        fig_hm = go.Figure(data=go.Heatmap(z=mat.values, x=list(mat.columns), y=list(mat.index), zmin=-1, zmax=1, colorscale="RdYlGn", text=mat.values, texttemplate="%{text:.2f}"))
         fig_hm.update_layout(template="plotly_dark", height=440, paper_bgcolor="#0b101b", plot_bgcolor="#0b101b")
         st.plotly_chart(fig_hm, use_container_width=True)
         for rn in inter_bundle.get("regime_notes", []):
@@ -733,12 +603,12 @@ with tab_orderflow:
         fig_cot.add_trace(go.Bar(x=cot_df["report_date"], y=cot_df["comm_net"], name="Commercial Hedgers Net", marker_color="#ef4444"))
         fig_cot.update_layout(template="plotly_dark", barmode="group", height=340, paper_bgcolor="#0b101b", plot_bgcolor="#0b101b")
         st.plotly_chart(fig_cot, use_container_width=True)
-        st.caption(f"Source: {cot_bundle['provenance']['source_name']} | Status: {cot_bundle['provenance']['status']} | {cot_bundle['provenance']['delay_info']}")
+        st.caption(f"Source: {cot_bundle['provenance']['source_name']} | Status: {_clean_status(cot_bundle['provenance']['status'])} | {cot_bundle['provenance']['delay_info']}")
     else:
         st.warning("CFTC COT data currently unavailable.")
 
     st.markdown("### Options & Gamma Exposure (GEX) Transparency")
-    st.warning(f"**COMEX Gold Options (OG) GEX Status:** `{gex_bundle['comex_gold_gex_status']}` — {gex_bundle['reason']}")
+    st.warning(f"**COMEX Gold Options (OG) GEX Status:** `{_clean_status(gex_bundle['comex_gold_gex_status'])}` — {gex_bundle['reason']}")
     if gex_bundle.get("gld_etf_oi_proxy"):
         st.json(gex_bundle["gld_etf_oi_proxy"])
 
@@ -757,8 +627,7 @@ with tab_news:
     ev_ts_in = st.text_input("Event Timestamp (UTC ISO, e.g. 2026-12-10T13:30:00Z)", value="")
     ev_nm_in = st.text_input("Event Name", value="US CPI Release")
     if st.button("Measure Price Reaction") and ev_ts_in:
-        react = analyze_event_reaction(df_ltf, ev_ts_in, ev_nm_in)
-        st.json(react)
+        st.json(analyze_event_reaction(df_ltf, ev_ts_in, ev_nm_in))
 
     st.markdown("### Financial & Geopolitical News Feed (Fed RSS + Finnhub + GDELT)")
     if news_bundle.get("articles"):
@@ -848,7 +717,9 @@ with tab_registry:
         inter_bundle["provenance"],
         macro_bundle["treasury"]["provenance"],
     ]
-    st.dataframe(pd.DataFrame(prov_rows)[["source_name", "instrument", "market_type", "status", "data_timestamp", "delay_info", "reliability", "validation_result"]], use_container_width=True, hide_index=True)
+    prov_df = pd.DataFrame(prov_rows)
+    prov_df["status"] = prov_df["status"].apply(_clean_status)
+    st.dataframe(prov_df[["source_name", "instrument", "market_type", "status", "data_timestamp", "delay_info", "reliability", "validation_result"]], use_container_width=True, hide_index=True)
 
     st.markdown("### Audited Resource Registry (Free APIs vs Manual UI Only)")
     st.dataframe(pd.DataFrame(RESOURCE_REGISTRY), use_container_width=True, hide_index=True)
