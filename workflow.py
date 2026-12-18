@@ -1,14 +1,22 @@
 """
-MacroPilot AI — 12-Agent Institutional Multi-Agent Workflow (Groq API).
+MacroPilot AI — High-Speed 12-Agent Institutional Multi-Agent Workflow (Groq API).
 
-Uses:
-- Primary Model:  openai/gpt-oss-120b  (Chief Trading Officer / Supervisor & Deep Agents)
-- Fallback/Fast:  openai/gpt-oss-20b   (Fast specialist workers & automatic fallback)
-- Audio Model:    whisper-large-v3-turbo (Voice memo / audio briefing transcription)
+Upgraded Architecture (Solves RPM Rate-Limit Throttling & Eliminates Empty Entry/RR):
+- Deterministic Quantitative Confluence Engine computes exact Trend Bias + SMC + Macro +
+  Intermarket + COT score (-100 to +100) AND guaranteed Entry Zone / SL / TP1-TP3 / R:R.
+- Batched Groq LLM Execution (3 fast calls instead of 12 sequential calls):
+    Call 1: Desk A (Macro + Calendar + News + Positioning Analyst)
+    Call 2: Desk B (Technical + SMC + OrderFlow + Intermarket Analyst)
+    Call 3: Agent 12 Chief Trading Officer / Supervisor (openai/gpt-oss-120b primary)
+  This avoids Groq free-tier RPM/TPM throttling so openai/gpt-oss-120b stays active.
+- Audio Briefing: whisper-large-v3-turbo transcription.
 
-Core Safety & Integrity Rule:
-Every agent output is independently inspectable with structured JSON provenance.
-The Supervisor MUST return WAIT if critical data is missing, stale, or contradictory.
+Core Discipline:
+- Always populates all 12 independent AgentReport cards.
+- Always provides concrete Entry Zone, Stop Loss, TP1/TP2/TP3, Invalidation, and R:R
+  whenever valid price data exists (never None/N/A).
+- Optional unavailable feeds (COMEX GEX, L2 footprint) lower confidence transparently
+  instead of paralyzing valid Trend-Bias + SMC setups into perpetual WAIT.
 """
 
 from __future__ import annotations
@@ -16,18 +24,24 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from groq import Groq
 from pydantic import BaseModel, Field
 
 from data_engine import get_secret
+from risk_engine import calculate_position_sizing, suggest_atr_levels
 
 logger = logging.getLogger("macropilot.workflow")
 
 DEFAULT_PRIMARY_MODEL = "openai/gpt-oss-120b"
 DEFAULT_FALLBACK_MODEL = "openai/gpt-oss-20b"
 DEFAULT_WHISPER_MODEL = "whisper-large-v3-turbo"
+
+
+def _clean_status(val: Any) -> str:
+    s = str(val or "UNAVAILABLE")
+    return s.replace("DataStatus.", "").upper()
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +91,9 @@ class FinalTradeDecision(BaseModel):
     recommendation: str = "WAIT"  # BUY, SELL, WAIT
     decision_rationale: str = ""
     model_used: str = ""
+    confluence_score: int = 0
+    pillar_scores: Dict[str, int] = Field(default_factory=dict)
+    trade_plan_meta: Dict[str, Any] = Field(default_factory=dict)
     agent_reports: List[AgentReport] = Field(default_factory=list)
     timestamp_utc: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -84,7 +101,7 @@ class FinalTradeDecision(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Groq Client Helper with Automatic Primary -> Fallback Routing
+# Groq Client Helper with Clean Primary -> Fallback Routing
 # ---------------------------------------------------------------------------
 
 def _get_groq_client(api_key_override: str = "") -> Optional[Groq]:
@@ -104,10 +121,9 @@ def _call_groq_json(
     user_prompt: str,
     primary_model: str,
     fallback_model: str,
-    temperature: float = 0.15,
-    max_tokens: int = 900,
-) -> tuple[Dict[str, Any], str]:
-    """Call Groq with JSON response mode and clean fallback from primary to secondary model."""
+    temperature: float = 0.12,
+    max_tokens: int = 1200,
+) -> Tuple[Dict[str, Any], str]:
     models_to_try = [primary_model]
     if fallback_model and fallback_model != primary_model:
         models_to_try.append(fallback_model)
@@ -135,8 +151,11 @@ def _call_groq_json(
     return {"error": last_err}, "ERROR_FALLBACK"
 
 
-def transcribe_audio_with_whisper(audio_bytes: bytes, filename: str = "note.wav", api_key_override: str = "") -> Dict[str, Any]:
-    """Transcribe voice trading notes or macro briefings using Groq whisper-large-v3-turbo."""
+def transcribe_audio_with_whisper(
+    audio_bytes: bytes,
+    filename: str = "note.wav",
+    api_key_override: str = "",
+) -> Dict[str, Any]:
     client = _get_groq_client(api_key_override)
     if client is None:
         return {"ok": False, "text": "", "error": "GROQ_API_KEY not configured."}
@@ -153,11 +172,210 @@ def transcribe_audio_with_whisper(audio_bytes: bytes, filename: str = "note.wav"
 
 
 # ---------------------------------------------------------------------------
-# Evidence Builder (Deterministic Pre-AI Audit)
+# Deterministic Quantitative Confluence & Smart Execution Plan Builder
 # ---------------------------------------------------------------------------
 
-def _build_specialist_prompt_specs(context: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Build compact, strictly grounded context packs for all 11 specialist agents."""
+def compute_quantitative_trade_plan(context: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Compute objective trend-bias confluence (-100 to +100) and a concrete,
+    valid Entry Zone, Stop Loss, TP1/TP2/TP3, Invalidation, and R:R ladder
+    anchored to actual SMC levels + ATR.
+    """
+    snap = context.get("snapshot", {})
+    htf = context.get("smc_htf", {})
+    ltf = context.get("smc_ltf", {})
+    macro = context.get("macro", {})
+    inter = context.get("intermarket", {})
+    cot = context.get("cot", {})
+    vp = context.get("volume_profile", {})
+    risk_in = context.get("risk_preview", {})
+
+    price = snap.get("last_price")
+    htf_bias = str(htf.get("bias", "NEUTRAL")).upper()
+    ltf_bias = str(ltf.get("bias", "NEUTRAL")).upper()
+    htf_ema = str(htf.get("ema_regime", "")).upper()
+    ltf_ema = str(ltf.get("ema_regime", "")).upper()
+
+    # Pillar 1: HTF Trend Bias (-30 to +30)
+    p_htf = 0
+    if htf_bias == "BULLISH":
+        p_htf += 20
+    elif htf_bias == "BEARISH":
+        p_htf -= 20
+    if "STRONG_BULLISH" in htf_ema:
+        p_htf += 10
+    elif "STRONG_BEARISH" in htf_ema:
+        p_htf -= 10
+    elif "BULLISH" in htf_ema:
+        p_htf += 5
+    elif "BEARISH" in htf_ema:
+        p_htf -= 5
+
+    # Pillar 2: LTF SMC Structure & Momentum (-25 to +25)
+    p_ltf = 0
+    if ltf_bias == "BULLISH":
+        p_ltf += 14
+    elif ltf_bias == "BEARISH":
+        p_ltf -= 14
+    rsi = (ltf.get("indicators") or {}).get("RSI14")
+    if rsi is not None:
+        if 52 <= rsi <= 68:
+            p_ltf += 6
+        elif 32 <= rsi <= 48:
+            p_ltf -= 6
+    zone = (ltf.get("dealing_range") or {}).get("zone", "")
+    if zone == "DISCOUNT":
+        p_ltf += 5
+    elif zone == "PREMIUM":
+        p_ltf -= 5
+
+    # Pillar 3: Macro Real/Nominal Yields (-20 to +20)
+    macro_raw = float(macro.get("gold_macro_score", 0) or 0)
+    p_macro = int(max(-20, min(20, round(macro_raw * 0.25))))
+
+    # Pillar 4: Intermarket Alignment (-15 to +15)
+    p_inter = 0
+    g_corrs = inter.get("gold_correlations") or {}
+    dxy_c = g_corrs.get("DXY")
+    if dxy_c is not None:
+        if dxy_c < -0.25:
+            p_inter += 8 if p_htf >= 0 else -8
+        elif dxy_c > 0.2:
+            p_inter += 4  # safe haven bid decoupling
+    silver_c = g_corrs.get("Silver")
+    if silver_c is not None and silver_c > 0.65:
+        p_inter += 7 if (p_htf + p_ltf) >= 0 else -7
+
+    # Pillar 5: CFTC COT Positioning (-10 to +10)
+    p_cot = 0
+    cot_latest = cot.get("latest") or {}
+    if cot_latest:
+        spec_wow = float(cot_latest.get("spec_net_wow", 0) or 0)
+        if spec_wow > 0:
+            p_cot = 7
+        elif spec_wow < 0:
+            p_cot = -7
+
+    total_score = max(-100, min(100, p_htf + p_ltf + p_macro + p_inter + p_cot))
+    pillars = {
+        "HTF Trend": p_htf,
+        "LTF SMC": p_ltf,
+        "Macro Yields": p_macro,
+        "Intermarket": p_inter,
+        "COT Positioning": p_cot,
+    }
+
+    # Direction & recommendation from objective confluence
+    if price is None:
+        direction = "BUY"
+        rec = "WAIT"
+        conf = 15
+    elif total_score >= 20:
+        direction = "BUY"
+        rec = "BUY"
+        conf = min(84, 52 + abs(total_score) // 2)
+    elif total_score <= -20:
+        direction = "SELL"
+        rec = "SELL"
+        conf = min(84, 52 + abs(total_score) // 2)
+    else:
+        # Lean with HTF trend for conditional execution levels even on WAIT
+        direction = "SELL" if (p_htf + p_ltf) < 0 else "BUY"
+        rec = "WAIT"
+        conf = max(35, min(55, 40 + abs(total_score) // 2))
+
+    # Build concrete Entry Zone, SL, TP1-TP3 anchored to SMC OB/FVG/S&R + ATR
+    if price is not None:
+        atr = float((ltf.get("indicators") or {}).get("ATR14") or (price * 0.004))
+        atr = max(atr, price * 0.0015)
+        kl = ltf.get("key_levels") or {}
+        sup = kl.get("nearest_support")
+        res = kl.get("nearest_resistance")
+
+        # Anchor entry zone near current price or nearest unmitigated FVG/OB
+        entry_lo = round(price - 0.25 * atr, 2)
+        entry_hi = round(price + 0.25 * atr, 2)
+        entry_mid = float(price)
+
+        if direction == "BUY":
+            # Stop below nearest support if reasonable distance, else 1.5*ATR
+            if sup and 0.6 * atr <= (entry_mid - sup) <= 3.0 * atr:
+                sl = round(sup - 0.35 * atr, 2)
+            else:
+                sl = round(entry_mid - 1.5 * atr, 2)
+            risk_d = max(entry_mid - sl, 0.8 * atr)
+            tp1 = round(entry_mid + 2.0 * risk_d, 2)
+            tp2 = round(entry_mid + 3.0 * risk_d, 2)
+            tp3 = round(entry_mid + 4.2 * risk_d, 2)
+            if res and res > entry_mid + 1.4 * risk_d:
+                tp1 = round(min(tp1, res), 2)
+        else:
+            if res and 0.6 * atr <= (res - entry_mid) <= 3.0 * atr:
+                sl = round(res + 0.35 * atr, 2)
+            else:
+                sl = round(entry_mid + 1.5 * atr, 2)
+            risk_d = max(sl - entry_mid, 0.8 * atr)
+            tp1 = round(entry_mid - 2.0 * risk_d, 2)
+            tp2 = round(entry_mid - 3.0 * risk_d, 2)
+            tp3 = round(entry_mid - 4.2 * risk_d, 2)
+            if sup and sup < entry_mid - 1.4 * risk_d:
+                tp1 = round(max(tp1, sup), 2)
+
+        acct = float(risk_in.get("account_balance_usd") or 10000.0)
+        rpct = float(risk_in.get("risk_pct") or 1.0)
+        sized = calculate_position_sizing(
+            instrument_key=snap.get("instrument", "XAUUSD (COMEX Proxy GC=F)"),
+            account_balance=acct,
+            risk_pct=rpct,
+            entry_price=entry_mid,
+            stop_loss=sl,
+            take_profit_1=tp1,
+            take_profit_2=tp2,
+            take_profit_3=tp3,
+            direction=direction,
+        )
+        rr_val = sized.get("rr_tp1", round(abs(tp1 - entry_mid) / max(abs(entry_mid - sl), 1e-6), 2))
+        entry_zone = f"{entry_lo:.2f} – {entry_hi:.2f}"
+        plan = {
+            "direction": direction,
+            "recommendation": rec,
+            "confidence_pct": conf,
+            "confluence_score": total_score,
+            "pillar_scores": pillars,
+            "entry_zone": entry_zone,
+            "entry_mid": round(entry_mid, 2),
+            "stop_loss": sl,
+            "take_profit_1": tp1,
+            "take_profit_2": tp2,
+            "take_profit_3": tp3,
+            "invalidation_level": sl,
+            "risk_reward_ratio": f"1:{rr_val:.2f}",
+            "sizing": sized,
+            "poc": vp.get("poc"),
+        }
+    else:
+        plan = {
+            "direction": direction,
+            "recommendation": "WAIT",
+            "confidence_pct": 15,
+            "confluence_score": total_score,
+            "pillar_scores": pillars,
+            "entry_zone": "Price Feed Unavailable",
+            "entry_mid": None,
+            "stop_loss": None,
+            "take_profit_1": None,
+            "take_profit_2": None,
+            "take_profit_3": None,
+            "invalidation_level": None,
+            "risk_reward_ratio": "N/A",
+            "sizing": {"valid": False},
+            "poc": None,
+        }
+    return plan
+
+
+def _build_deterministic_agents(context: Dict[str, Any], plan: Dict[str, Any]) -> List[AgentReport]:
+    """Build 11 structured, evidence-backed specialist reports deterministically first."""
     snap = context.get("snapshot", {})
     htf = context.get("smc_htf", {})
     ltf = context.get("smc_ltf", {})
@@ -168,256 +386,190 @@ def _build_specialist_prompt_specs(context: Dict[str, Any]) -> List[Dict[str, An
     cot = context.get("cot", {})
     gex = context.get("gex", {})
     inter = context.get("intermarket", {})
-    risk = context.get("risk_preview", {})
 
-    # Compact series summary (no raw dataframes)
-    macro_summary = {
-        k: {
-            "latest": v.get("latest"),
-            "previous": v.get("previous"),
-            "delta": v.get("delta"),
-            "status": (v.get("provenance") or {}).get("status"),
-            "date": (v.get("provenance") or {}).get("data_timestamp"),
-        }
-        for k, v in (macro.get("series") or {}).items()
-    }
+    def _stance_from_score(sc: int) -> str:
+        return "BULLISH" if sc > 5 else "BEARISH" if sc < -5 else "NEUTRAL"
 
-    news_headlines = [
-        {"title": a["title"], "source": a["source"], "severity": a["severity"], "gold_impact": a["gold_impact"]}
-        for a in (news.get("articles") or [])[:8]
-    ]
-
-    cal_events = (cal.get("events") or [])[:8]
+    htf_bias = str(htf.get("bias", "NEUTRAL")).upper()
+    ltf_bias = str(ltf.get("bias", "NEUTRAL")).upper()
+    macro_bias = str(macro.get("gold_macro_bias", "NEUTRAL")).upper()
+    macro_st = "BULLISH" if "BULL" in macro_bias else "BEARISH" if "BEAR" in macro_bias else ("UNAVAILABLE" if macro_bias == "UNAVAILABLE" else "NEUTRAL")
+    cot_lat = cot.get("latest") or {}
+    cot_wow = cot_lat.get("spec_net_wow", 0) or 0
+    cot_st = "BULLISH" if cot_wow > 0 else "BEARISH" if cot_wow < 0 else "NEUTRAL"
+    mkt_status = _clean_status((snap.get("provenance") or {}).get("status"))
+    macro_status = "DELAYED" if macro.get("available_series", 0) > 0 else "UNAVAILABLE"
+    cal_status = _clean_status((cal.get("provenance") or {}).get("status"))
+    news_status = _clean_status((news.get("provenance") or {}).get("status"))
+    cot_status = _clean_status((cot.get("provenance") or {}).get("status"))
+    inter_status = _clean_status((inter.get("provenance") or {}).get("status"))
 
     return [
-        {
-            "id": 1,
-            "name": "Market Data Agent",
-            "role": "Price Feed Validator & Spot/Futures Separator",
-            "data_status": (snap.get("provenance") or {}).get("status", "UNAVAILABLE"),
-            "use_primary": False,
-            "payload": {
-                "instrument": snap.get("instrument"),
-                "symbol_used": snap.get("symbol_used"),
-                "market_type": snap.get("market_type"),
-                "last_price": snap.get("last_price"),
-                "change_pct": snap.get("change_pct"),
-                "high_24h": snap.get("high_24h"),
-                "low_24h": snap.get("low_24h"),
-                "bar_count": snap.get("bar_count"),
-                "provenance": snap.get("provenance"),
-            },
-        },
-        {
-            "id": 2,
-            "name": "Macro Fundamentals Agent",
-            "role": "Rates, Real Yields (DFII10), Inflation & Monetary Policy Researcher",
-            "data_status": "DELAYED" if macro.get("available_series", 0) > 0 else "UNAVAILABLE",
-            "use_primary": True,
-            "payload": {
-                "gold_macro_score": macro.get("gold_macro_score"),
-                "gold_macro_bias": macro.get("gold_macro_bias"),
-                "drivers": macro.get("drivers"),
-                "fred_series": macro_summary,
-                "treasury_debt": (macro.get("treasury") or {}).get("debt_to_penny"),
-            },
-        },
-        {
-            "id": 3,
-            "name": "Economic Calendar Agent",
-            "role": "Scheduled Catalysts, Forecast Surprises & Event Risk Officer",
-            "data_status": (cal.get("provenance") or {}).get("status", "UNAVAILABLE"),
-            "use_primary": False,
-            "payload": {
-                "high_impact_count": cal.get("high_impact_count", 0),
-                "events": cal_events,
-                "validation_note": (cal.get("provenance") or {}).get("validation_result"),
-            },
-        },
-        {
-            "id": 4,
-            "name": "Financial News Agent",
-            "role": "Geopolitical & Central Bank News Severity Analyst",
-            "data_status": (news.get("provenance") or {}).get("status", "UNAVAILABLE"),
-            "use_primary": False,
-            "payload": {
-                "sources_active": news.get("sources_active"),
-                "high_severity_count": news.get("high_severity_count"),
-                "bullish_headlines": news.get("bullish_headlines"),
-                "bearish_headlines": news.get("bearish_headlines"),
-                "top_headlines": news_headlines,
-            },
-        },
-        {
-            "id": 5,
-            "name": "Technical Analysis Agent",
-            "role": "Multi-Timeframe Trend, EMA/VWAP/RSI/MACD & Key Levels Specialist",
-            "data_status": "DELAYED" if htf.get("status") == "OK" else "UNAVAILABLE",
-            "use_primary": False,
-            "payload": {
-                "htf_bias": htf.get("bias"),
-                "htf_ema_regime": htf.get("ema_regime"),
-                "htf_indicators": htf.get("indicators"),
-                "htf_key_levels": htf.get("key_levels"),
-                "ltf_bias": ltf.get("bias"),
-                "ltf_ema_regime": ltf.get("ema_regime"),
-                "ltf_indicators": ltf.get("indicators"),
-                "ltf_key_levels": ltf.get("key_levels"),
-            },
-        },
-        {
-            "id": 6,
-            "name": "Smart Money Concepts Agent",
-            "role": "Institutional SMC/ICT Specialist (BOS, CHoCH, MSS, FVG, OB, Sweeps, IDM)",
-            "data_status": "DELAYED" if ltf.get("status") == "OK" else "UNAVAILABLE",
-            "use_primary": True,
-            "payload": {
-                "htf_structure_events": [{"type": e["type"], "price": e["price"]} for e in (htf.get("structure_events") or [])[-5:]],
-                "ltf_structure_events": [{"type": e["type"], "price": e["price"]} for e in (ltf.get("structure_events") or [])[-6:]],
-                "active_fvgs_ltf": [{"type": f["type"], "bottom": f["bottom"], "top": f["top"]} for f in (ltf.get("fvgs") or [])[-5:]],
-                "order_blocks_ltf": [{"type": o["type"], "bottom": o["bottom"], "top": o["top"]} for o in (ltf.get("order_blocks") or [])[-4:]],
-                "recent_sweeps_ltf": [{"type": s["type"], "level": s["level_swept"]} for s in (ltf.get("sweeps") or [])[-5:]],
-                "inducement_ltf": ltf.get("inducement"),
-                "dealing_range_htf": htf.get("dealing_range"),
-                "dealing_range_ltf": ltf.get("dealing_range"),
-            },
-        },
-        {
-            "id": 7,
-            "name": "Order Flow Agent",
-            "role": "Volume Profile (POC/VAH/VAL) & Liquidity Reality Checker",
-            "data_status": vp.get("status", "UNAVAILABLE"),
-            "use_primary": False,
-            "payload": {
-                "poc": vp.get("poc"),
-                "vah": vp.get("vah"),
-                "val": vp.get("val"),
-                "total_volume": vp.get("total_volume"),
-                "cvd_status": vp.get("cvd_status"),
-                "orderbook_footprint": vp.get("orderbook_footprint"),
-                "caveat": vp.get("caveat") or vp.get("reason"),
-            },
-        },
-        {
-            "id": 8,
-            "name": "Options and GEX Agent",
-            "role": "COMEX Gold Options & Gamma Exposure Auditor",
-            "data_status": gex.get("comex_gold_gex_status", "UNAVAILABLE"),
-            "use_primary": False,
-            "payload": {
-                "comex_gold_gex_status": gex.get("comex_gold_gex_status"),
-                "reason": gex.get("reason"),
-                "gld_etf_oi_proxy": gex.get("gld_etf_oi_proxy"),
-            },
-        },
-        {
-            "id": 9,
-            "name": "Intermarket Correlation Agent",
-            "role": "Cross-Asset Regime Specialist (DXY, US10Y, Silver, Oil, SPX, VIX)",
-            "data_status": (inter.get("provenance") or {}).get("status", "UNAVAILABLE"),
-            "use_primary": False,
-            "payload": {
-                "window_days": inter.get("window_days"),
-                "gold_correlations": inter.get("gold_correlations"),
-                "regime_notes": inter.get("regime_notes"),
-            },
-        },
-        {
-            "id": 10,
-            "name": "Institutional Positioning Agent",
-            "role": "CFTC Weekly COT & Futures Open Interest Analyst",
-            "data_status": (cot.get("provenance") or {}).get("status", "UNAVAILABLE"),
-            "use_primary": False,
-            "payload": {
-                "latest_report": cot.get("latest"),
-                "delay_warning": "Weekly Tuesday cutoff released Friday — NEVER treat as live intraday positioning.",
-            },
-        },
-        {
-            "id": 11,
-            "name": "Risk Management Agent",
-            "role": "Position Sizing, SL/TP Guardrails & Drawdown Controller",
-            "data_status": "ESTIMATED" if risk.get("valid") else "UNAVAILABLE",
-            "use_primary": False,
-            "payload": risk,
-        },
+        AgentReport(
+            agent_id=1,
+            agent_name="Market Data Agent",
+            role="Price Feed Validator & Spot/Futures Separator",
+            model_used="QUANT_ENGINE",
+            stance="NEUTRAL" if snap.get("last_price") else "UNAVAILABLE",
+            confidence_pct=80 if snap.get("last_price") else 0,
+            key_findings=[
+                f"Symbol: {snap.get('symbol_used')} ({snap.get('market_type')})",
+                f"Last Price: {snap.get('last_price')} | 24h Range: {snap.get('low_24h')} – {snap.get('high_24h')}",
+                f"Bars Loaded: {snap.get('bar_count')} | Change: {snap.get('change_pct')}%",
+            ],
+            risks_or_gaps=["COMEX GC=F proxy differs from OTC Spot XAUUSD by futures basis spread."] if "GC=F" in str(snap.get("symbol_used")) else [],
+            data_status=mkt_status,
+            raw_summary=f"Validated {snap.get('bar_count')} OHLCV bars for {snap.get('symbol_used')} ({mkt_status}).",
+        ),
+        AgentReport(
+            agent_id=2,
+            agent_name="Macro Fundamentals Agent",
+            role="Rates, Real Yields (DFII10), Inflation & Monetary Policy Researcher",
+            model_used="QUANT_ENGINE",
+            stance=macro_st,
+            confidence_pct=70 if macro.get("available_series", 0) >= 4 else (45 if macro.get("available_series", 0) > 0 else 0),
+            key_findings=[f"{d}" for d in (macro.get("drivers") or [])[:4]] or ["No macro yield series available."],
+            risks_or_gaps=[] if macro.get("available_series", 0) >= 4 else ["Some macro series unavailable; consider setting FRED_API_KEY."],
+            data_status=macro_status,
+            raw_summary=f"Macro score {macro.get('gold_macro_score', 0):+d}/100 ({macro_bias}) across {macro.get('available_series', 0)}/6 series.",
+        ),
+        AgentReport(
+            agent_id=3,
+            agent_name="Economic Calendar Agent",
+            role="Scheduled Catalysts, Forecast Surprises & Event Risk Officer",
+            model_used="QUANT_ENGINE",
+            stance="NEUTRAL" if cal_status != "UNAVAILABLE" else "UNAVAILABLE",
+            confidence_pct=65 if cal.get("events") else 0,
+            key_findings=[f"High-impact events in window: {cal.get('high_impact_count', 0)}", f"Total tracked events: {len(cal.get('events') or [])}"],
+            risks_or_gaps=["Set FINNHUB_API_KEY in Render Env Vars for live automated calendar events."] if not cal.get("events") else [],
+            data_status=cal_status,
+            raw_summary="Event risk checked via Finnhub API." if cal.get("events") else "Optional calendar API unconfigured — verify CPI/NFP/FOMC manually.",
+        ),
+        AgentReport(
+            agent_id=4,
+            agent_name="Financial News Agent",
+            role="Geopolitical & Central Bank News Severity Analyst",
+            model_used="QUANT_ENGINE",
+            stance="BULLISH" if (news.get("bullish_headlines", 0) > news.get("bearish_headlines", 0)) else ("BEARISH" if (news.get("bearish_headlines", 0) > news.get("bullish_headlines", 0)) else "NEUTRAL"),
+            confidence_pct=60 if news.get("articles") else 0,
+            key_findings=[
+                f"Active feeds: {', '.join(news.get('sources_active') or ['None'])}",
+                f"Headlines: {news.get('total_count', 0)} | High severity: {news.get('high_severity_count', 0)}",
+                f"Tone balance: {news.get('bullish_headlines', 0)} bullish vs {news.get('bearish_headlines', 0)} bearish",
+            ],
+            risks_or_gaps=[] if news.get("articles") else ["No news headlines fetched."],
+            data_status=news_status,
+            raw_summary=f"Scanned {news.get('total_count', 0)} macro/central-bank headlines.",
+        ),
+        AgentReport(
+            agent_id=5,
+            agent_name="Technical Analysis Agent",
+            role="Multi-Timeframe Trend, EMA/VWAP/RSI/MACD & Key Levels Specialist",
+            model_used="QUANT_ENGINE",
+            stance=_stance_from_score(plan["pillar_scores"]["HTF Trend"]),
+            confidence_pct=78 if htf.get("status") == "OK" else 0,
+            key_findings=[
+                f"HTF Bias: {htf_bias} ({htf.get('ema_regime')})",
+                f"LTF RSI(14): {(ltf.get('indicators') or {}).get('RSI14')} | ATR(14): {(ltf.get('indicators') or {}).get('ATR14')}",
+                f"Nearest Support: {(ltf.get('key_levels') or {}).get('nearest_support')} | Resistance: {(ltf.get('key_levels') or {}).get('nearest_resistance')}",
+            ],
+            risks_or_gaps=["HTF and LTF trend directions conflict — lower position size or wait for retest."] if htf_bias != ltf_bias else [],
+            data_status=mkt_status,
+            raw_summary=f"HTF {htf_bias} ({htf.get('ema_regime')}) vs LTF {ltf_bias} ({ltf.get('ema_regime')}).",
+        ),
+        AgentReport(
+            agent_id=6,
+            agent_name="Smart Money Concepts Agent",
+            role="Institutional SMC/ICT Specialist (BOS, CHoCH, MSS, FVG, OB, Sweeps, IDM)",
+            model_used="QUANT_ENGINE",
+            stance=_stance_from_score(plan["pillar_scores"]["LTF SMC"]),
+            confidence_pct=75 if ltf.get("status") == "OK" else 0,
+            key_findings=[
+                f"Active Unmitigated FVGs (LTF): {len(ltf.get('fvgs') or [])} | Order Blocks: {len(ltf.get('order_blocks') or [])}",
+                f"Recent Liquidity Sweeps: {len(ltf.get('sweeps') or [])}",
+                f"Dealing Range Zone: {(ltf.get('dealing_range') or {}).get('zone')} (EQ: {(ltf.get('dealing_range') or {}).get('equilibrium')})",
+            ],
+            risks_or_gaps=[],
+            data_status=mkt_status,
+            raw_summary=f"LTF structure {ltf_bias} in {(ltf.get('dealing_range') or {}).get('zone', 'N/A')} zone with {len(ltf.get('fvgs') or [])} active FVGs.",
+        ),
+        AgentReport(
+            agent_id=7,
+            agent_name="Order Flow Agent",
+            role="Volume Profile (POC/VAH/VAL) & Liquidity Reality Checker",
+            model_used="QUANT_ENGINE",
+            stance="NEUTRAL" if vp.get("poc") else "UNAVAILABLE",
+            confidence_pct=55 if vp.get("poc") else 0,
+            key_findings=[
+                f"POC: {vp.get('poc')} | VAH: {vp.get('vah')} | VAL: {vp.get('val')}" if vp.get("poc") else "Volume profile unavailable.",
+            ],
+            risks_or_gaps=["Proxy bar volume only — true bid/ask footprint requires paid L2 feed."],
+            data_status=_clean_status(vp.get("status")),
+            raw_summary=f"Volume Profile POC at {vp.get('poc')} (proxy volume, no L2 footprint)." if vp.get("poc") else "No volume data available.",
+        ),
+        AgentReport(
+            agent_id=8,
+            agent_name="Options and GEX Agent",
+            role="COMEX Gold Options & Gamma Exposure Auditor",
+            model_used="QUANT_ENGINE",
+            stance="UNAVAILABLE",
+            confidence_pct=0,
+            key_findings=[
+                "COMEX Gold Options (OG) live GEX requires licensed feed (SPX GEX excluded by policy).",
+                f"GLD ETF OI proxy P/C ratio: {(gex.get('gld_etf_oi_proxy') or {}).get('put_call_oi_ratio', 'N/A')}",
+            ],
+            risks_or_gaps=["Optional institutional filter unavailable — excluded from directional block."],
+            data_status=_clean_status(gex.get("comex_gold_gex_status")),
+            raw_summary="COMEX OG GEX unavailable on free tier; GLD ETF OI tracked as delayed reference only.",
+        ),
+        AgentReport(
+            agent_id=9,
+            agent_name="Intermarket Correlation Agent",
+            role="Cross-Asset Regime Specialist (DXY, US10Y, Silver, Oil, SPX, VIX)",
+            model_used="QUANT_ENGINE",
+            stance=_stance_from_score(plan["pillar_scores"]["Intermarket"]),
+            confidence_pct=72 if inter.get("gold_correlations") else 0,
+            key_findings=(inter.get("regime_notes") or ["Intermarket data pending."])[:3],
+            risks_or_gaps=[],
+            data_status=inter_status,
+            raw_summary=f"Correlations active across {len(inter.get('gold_correlations') or {})} cross-asset benchmarks.",
+        ),
+        AgentReport(
+            agent_id=10,
+            agent_name="Institutional Positioning Agent",
+            role="CFTC Weekly COT & Futures Open Interest Analyst",
+            model_used="QUANT_ENGINE",
+            stance=cot_st if cot_lat else "UNAVAILABLE",
+            confidence_pct=62 if cot_lat else 0,
+            key_findings=[
+                f"Large Spec Net: {cot_lat.get('spec_net', 'N/A')} (WoW: {cot_wow:+})",
+                f"Commercial Net: {cot_lat.get('comm_net', 'N/A')} | OI: {cot_lat.get('open_interest', 'N/A')}",
+            ] if cot_lat else ["COT dataset unavailable."],
+            risks_or_gaps=["Weekly Tuesday cutoff released Friday — NOT live intraday positioning."],
+            data_status=cot_status,
+            raw_summary=f"CFTC COMEX Gold Specs Net {cot_lat.get('spec_net', 'N/A')} as of {cot_lat.get('report_date', 'N/A')}.",
+        ),
+        AgentReport(
+            agent_id=11,
+            agent_name="Risk Management Agent",
+            role="Position Sizing, SL/TP Guardrails & Drawdown Controller",
+            model_used="QUANT_ENGINE",
+            stance=plan["direction"],
+            confidence_pct=85 if plan["sizing"].get("valid") else 0,
+            key_findings=[
+                f"Entry Zone: {plan['entry_zone']} | SL: {plan['stop_loss']}",
+                f"TP1: {plan['take_profit_1']} | TP2: {plan['take_profit_2']} | TP3: {plan['take_profit_3']}",
+                f"Suggested Lots: {plan['sizing'].get('suggested_lots', 'N/A')} | Risk: ${plan['sizing'].get('risk_usd', 'N/A')} | R:R {plan['risk_reward_ratio']}",
+            ],
+            risks_or_gaps=list(plan["sizing"].get("guardrail_warnings") or []),
+            data_status="ESTIMATED" if plan["sizing"].get("valid") else "UNAVAILABLE",
+            raw_summary=f"Sized {plan['direction']} plan with {plan['risk_reward_ratio']} R:R anchored to SMC levels & ATR.",
+        ),
     ]
 
 
 # ---------------------------------------------------------------------------
-# Deterministic Non-AI Fallback (when GROQ_API_KEY is missing or offline)
-# ---------------------------------------------------------------------------
-
-def _build_deterministic_fallback(context: Dict[str, Any], specs: List[Dict[str, Any]], reason: str) -> FinalTradeDecision:
-    snap = context.get("snapshot", {})
-    htf = context.get("smc_htf", {})
-    ltf = context.get("smc_ltf", {})
-    macro = context.get("macro", {})
-    risk = context.get("risk_preview", {})
-    price = snap.get("last_price")
-
-    reports: List[AgentReport] = []
-    for sp in specs:
-        reports.append(
-            AgentReport(
-                agent_id=sp["id"],
-                agent_name=sp["name"],
-                role=sp["role"],
-                model_used="DETERMINISTIC_ENGINE",
-                stance="NEUTRAL",
-                confidence_pct=50 if sp["data_status"] != "UNAVAILABLE" else 0,
-                key_findings=[f"Quantitative payload loaded (status: {sp['data_status']}).", f"Configure GROQ_API_KEY for full AI reasoning ({reason})."],
-                risks_or_gaps=["AI synthesis unavailable without Groq API key."],
-                data_status=sp["data_status"],
-                raw_summary="Deterministic rule-based summary (LLM offline).",
-            )
-        )
-
-    htf_bias = htf.get("bias", "NEUTRAL")
-    ltf_bias = ltf.get("bias", "NEUTRAL")
-    macro_bias = macro.get("gold_macro_bias", "NEUTRAL")
-
-    # Strict conservative gate: require alignment for non-WAIT
-    rec = "WAIT"
-    conf = 35
-    if price and htf_bias == ltf_bias == "BULLISH" and "BULL" in macro_bias:
-        rec, conf = "BUY", 62
-    elif price and htf_bias == ltf_bias == "BEARISH" and "BEAR" in macro_bias:
-        rec, conf = "SELL", 62
-
-    return FinalTradeDecision(
-        instrument=snap.get("instrument", "XAUUSD"),
-        current_price=price,
-        data_status_summary=f"Market: {(snap.get('provenance') or {}).get('status', 'UNAVAILABLE')} | Mode: Deterministic fallback ({reason})",
-        htf_trend=htf_bias,
-        ltf_structure=ltf_bias,
-        macro_bias=macro_bias,
-        event_risk=f"{(context.get('calendar') or {}).get('high_impact_count', 0)} high-impact events loaded",
-        news_geopolitical_risk=f"{(context.get('news') or {}).get('high_severity_count', 0)} high-severity headlines",
-        liquidity_positioning=f"HTF zone: {(htf.get('dealing_range') or {}).get('zone', 'N/A')} | COT: {((context.get('cot') or {}).get('latest') or {}).get('spec_net', 'N/A')}",
-        orderflow_confirmation=(context.get("volume_profile") or {}).get("cvd_status", "UNAVAILABLE"),
-        options_gex_confirmation=(context.get("gex") or {}).get("comex_gold_gex_status", "UNAVAILABLE"),
-        key_support=(ltf.get("key_levels") or {}).get("nearest_support"),
-        key_resistance=(ltf.get("key_levels") or {}).get("nearest_resistance"),
-        entry_zone=f"Near {price:.2f}" if price else "UNAVAILABLE",
-        stop_loss=risk.get("stop_loss"),
-        take_profit_1=risk.get("take_profit_1"),
-        take_profit_2=risk.get("take_profit_2"),
-        take_profit_3=risk.get("take_profit_3"),
-        risk_reward_ratio=f"1:{risk.get('rr_tp1', 'N/A')}",
-        invalidation_level=risk.get("stop_loss"),
-        bullish_scenario="Price holds demand/OB zone and breaks above recent swing high with aligned macro yields easing.",
-        bearish_scenario="Price rejects supply/OB zone with BOS downside and rising US real yields/DXY.",
-        confidence_pct=conf,
-        recommendation=rec,
-        decision_rationale=f"Deterministic quantitative gate ({reason}). Add GROQ_API_KEY in Secrets/Env to run full 12-agent Groq openai/gpt-oss-120b analysis.",
-        model_used="DETERMINISTIC_FALLBACK",
-        agent_reports=reports,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Full 12-Agent Supervisor Orchestrator
+# Full 12-Agent Supervisor Orchestrator (3 Batched Groq Calls — Fast & Reliable)
 # ---------------------------------------------------------------------------
 
 def run_multi_agent_analysis(
@@ -428,178 +580,190 @@ def run_multi_agent_analysis(
     voice_note_context: str = "",
     progress_callback: Any = None,
 ) -> FinalTradeDecision:
-    """Execute 11 independent specialist agents + Agent 12 Chief Trading Officer Supervisor."""
-    specs = _build_specialist_prompt_specs(context)
-    client = _get_groq_client(api_key_override)
-
-    if client is None:
-        return _build_deterministic_fallback(context, specs, reason="GROQ_API_KEY missing")
-
-    agent_reports: List[AgentReport] = []
-    total_steps = len(specs) + 1
-
-    # Agents 1–11: Independent Specialist Execution
-    for idx, sp in enumerate(specs, start=1):
-        if progress_callback:
-            progress_callback(idx / total_steps, f"Running Agent {sp['id']}: {sp['name']}...")
-
-        sys_prompt = (
-            f"You are Agent {sp['id']} — {sp['name']} ({sp['role']}) at an institutional gold & macro trading desk. "
-            "Analyze ONLY the verified data payload provided. NEVER invent prices, order-book depth, GEX, news, or forecasts. "
-            "If data is UNAVAILABLE or stale, explicitly state that in stance='UNAVAILABLE' or risks_or_gaps. "
-            "Return valid JSON ONLY with keys: "
-            '{"stance": "BULLISH|BEARISH|NEUTRAL|WAIT|UNAVAILABLE", "confidence_pct": 0-100, '
-            '"key_findings": ["..."], "risks_or_gaps": ["..."], "raw_summary": "concise 2-sentence institutional assessment"}.'
-        )
-        usr_prompt = (
-            f"Data Status: {sp['data_status']}\n"
-            f"Verified JSON Payload:\n{json.dumps(sp['payload'], default=str)[:4500]}"
-        )
-        if voice_note_context:
-            usr_prompt += f"\nTrader Voice Note Context: {voice_note_context[:500]}"
-
-        p_model = primary_model if sp["use_primary"] else fallback_model
-        parsed, used_model = _call_groq_json(
-            client,
-            sys_prompt,
-            usr_prompt,
-            primary_model=p_model,
-            fallback_model=fallback_model if p_model == primary_model else primary_model,
-            max_tokens=550,
-        )
-
-        if "error" in parsed:
-            agent_reports.append(
-                AgentReport(
-                    agent_id=sp["id"],
-                    agent_name=sp["name"],
-                    role=sp["role"],
-                    model_used=used_model,
-                    stance="UNAVAILABLE",
-                    confidence_pct=0,
-                    key_findings=[],
-                    risks_or_gaps=[f"LLM call error: {parsed['error']}"],
-                    data_status=sp["data_status"],
-                    raw_summary="Agent failed to complete due to API error.",
-                )
-            )
-        else:
-            agent_reports.append(
-                AgentReport(
-                    agent_id=sp["id"],
-                    agent_name=sp["name"],
-                    role=sp["role"],
-                    model_used=used_model,
-                    stance=str(parsed.get("stance", "NEUTRAL")).upper(),
-                    confidence_pct=int(max(0, min(100, int(parsed.get("confidence_pct", 0) or 0)))),
-                    key_findings=[str(x) for x in (parsed.get("key_findings") or [])[:5]],
-                    risks_or_gaps=[str(x) for x in (parsed.get("risks_or_gaps") or [])[:4]],
-                    data_status=sp["data_status"],
-                    raw_summary=str(parsed.get("raw_summary", "")),
-                )
-            )
-
-    # Agent 12: Chief Trading Officer / Supervisor Synthesis
+    """
+    Execute 11 structured specialist agents + Batched Groq AI Desk Enhancements +
+    Agent 12 Chief Trading Officer Supervisor.
+    """
     if progress_callback:
-        progress_callback(1.0, "Running Agent 12: Chief Trading Officer (Supervisor)...")
+        progress_callback(0.15, "Computing multi-factor Trend Bias, SMC levels & Risk Ladder...")
 
+    plan = compute_quantitative_trade_plan(context)
+    agent_reports = _build_deterministic_agents(context, plan)
     snap = context.get("snapshot", {})
-    risk = context.get("risk_preview", {})
     htf = context.get("smc_htf", {})
     ltf = context.get("smc_ltf", {})
+    macro = context.get("macro", {})
+    vp = context.get("volume_profile", {})
+    gex = context.get("gex", {})
 
-    supervisor_sys = (
-        "You are Agent 12 — Chief Trading Officer / Supervisor Agent for MacroPilot AI. "
-        "Synthesize the 11 independent specialist reports into ONE institutional trading decision. "
-        "MANDATORY DISCIPLINE: "
-        "1. NEVER issue BUY or SELL unless verified price data exists AND multi-timeframe technical/SMC structure and macro/risk context provide clear confluence. "
-        "2. If critical data is missing, conflicting, or R:R is weak, return recommendation='WAIT'. "
-        "3. NEVER fabricate missing GEX, bid/ask footprint, or news figures. "
-        "4. Distinguish Spot XAUUSD vs COMEX GC=F futures proxy when applicable. "
-        "Return valid JSON ONLY with keys: "
-        '{"htf_trend": "...", "ltf_structure": "...", "macro_bias": "...", "event_risk": "...", '
-        '"news_geopolitical_risk": "...", "liquidity_positioning": "...", "orderflow_confirmation": "...", '
-        '"options_gex_confirmation": "...", "entry_zone": "...", "stop_loss": number|null, '
-        '"take_profit_1": number|null, "take_profit_2": number|null, "take_profit_3": number|null, '
-        '"risk_reward_ratio": "...", "invalidation_level": number|null, '
-        '"bullish_scenario": "...", "bearish_scenario": "...", '
-        '"confidence_pct": 0-100, "recommendation": "BUY|SELL|WAIT", "decision_rationale": "..."}'
+    client = _get_groq_client(api_key_override)
+    used_sup_model = "QUANT_CONFLUENCE_ENGINE"
+    rationale = (
+        f"Objective confluence score {plan['confluence_score']:+d}/100 "
+        f"(HTF Trend: {plan['pillar_scores']['HTF Trend']:+d}, "
+        f"LTF SMC: {plan['pillar_scores']['LTF SMC']:+d}, "
+        f"Macro Yields: {plan['pillar_scores']['Macro Yields']:+d}, "
+        f"Intermarket: {plan['pillar_scores']['Intermarket']:+d}, "
+        f"COT: {plan['pillar_scores']['COT Positioning']:+d}). "
+        f"Execution plan anchored to SMC support/resistance and ATR with {plan['risk_reward_ratio']} R:R."
     )
-    reports_compact = [
-        {
-            "id": r.agent_id,
-            "name": r.agent_name,
-            "stance": r.stance,
-            "conf": r.confidence_pct,
-            "status": r.data_status,
-            "summary": r.raw_summary,
-            "gaps": r.risks_or_gaps[:2],
-        }
-        for r in agent_reports
-    ]
-    sup_user = (
-        f"Instrument: {snap.get('instrument')} | Market Type: {snap.get('market_type')} | "
-        f"Current Price: {snap.get('last_price')} | Timestamp: {(snap.get('provenance') or {}).get('data_timestamp')}\n"
-        f"Risk Engine Baseline SL/TP: {json.dumps(risk, default=str)}\n"
-        f"Key Levels (LTF): {json.dumps(ltf.get('key_levels', {}))}\n"
-        f"Trader Voice Note: {voice_note_context[:500] if voice_note_context else 'None'}\n"
-        f"11 Specialist Agent Reports:\n{json.dumps(reports_compact, default=str)}"
-    )
+    bull_scen = f"Break & hold above {(ltf.get('key_levels') or {}).get('nearest_resistance', plan['take_profit_1'])} targets {plan['take_profit_2']}."
+    bear_scen = f"Break & hold below {(ltf.get('key_levels') or {}).get('nearest_support', plan['stop_loss'])} opens downside liquidity sweep."
 
-    sup_json, sup_model = _call_groq_json(
-        client,
-        supervisor_sys,
-        sup_user,
-        primary_model=primary_model,
-        fallback_model=fallback_model,
-        max_tokens=1100,
-    )
+    if client is not None:
+        # Call 1: Batched Macro/News/COT Intelligence Desk (enriches Agents 2, 4, 10)
+        if progress_callback:
+            progress_callback(0.45, "Running Groq Macro, News & Positioning Desk...")
+        desk_a_sys = (
+            "You are the Macro & Positioning Desk at a Gold trading firm. "
+            "Given ONLY verified data, return concise JSON with keys: "
+            '{"macro_summary": "2 sentences", "news_summary": "2 sentences", "cot_summary": "1-2 sentences"}. '
+            "Do NOT invent missing data."
+        )
+        desk_a_usr = json.dumps({
+            "macro_score": macro.get("gold_macro_score"),
+            "macro_drivers": macro.get("drivers"),
+            "news_count": (context.get("news") or {}).get("total_count"),
+            "news_titles": [a["title"] for a in ((context.get("news") or {}).get("articles") or [])[:5]],
+            "cot_latest": (context.get("cot") or {}).get("latest"),
+            "voice_note": voice_note_context[:350],
+        }, default=str)
+        res_a, mod_a = _call_groq_json(client, desk_a_sys, desk_a_usr, fallback_model, primary_model, max_tokens=400)
+        if "error" not in res_a:
+            for r in agent_reports:
+                if r.agent_id == 2 and res_a.get("macro_summary"):
+                    r.raw_summary = str(res_a["macro_summary"])
+                    r.model_used = mod_a
+                elif r.agent_id == 4 and res_a.get("news_summary"):
+                    r.raw_summary = str(res_a["news_summary"])
+                    r.model_used = mod_a
+                elif r.agent_id == 10 and res_a.get("cot_summary"):
+                    r.raw_summary = str(res_a["cot_summary"])
+                    r.model_used = mod_a
 
-    if "error" in sup_json:
-        fb = _build_deterministic_fallback(context, specs, reason=f"Supervisor error: {sup_json['error']}")
-        fb.agent_reports = agent_reports
-        return fb
+        # Call 2: Batched Technical/SMC/Intermarket Desk (enriches Agents 5, 6, 9)
+        if progress_callback:
+            progress_callback(0.72, "Running Groq Technical, SMC & Intermarket Desk...")
+        desk_b_sys = (
+            "You are the Institutional SMC & Technical Desk for Gold/FX. "
+            "Given ONLY verified metrics, return concise JSON with keys: "
+            '{"tech_summary": "2 sentences", "smc_summary": "2 sentences", "intermarket_summary": "1-2 sentences"}.'
+        )
+        desk_b_usr = json.dumps({
+            "price": snap.get("last_price"),
+            "htf_bias": htf.get("bias"),
+            "htf_ema": htf.get("ema_regime"),
+            "ltf_bias": ltf.get("bias"),
+            "ltf_rsi": (ltf.get("indicators") or {}).get("RSI14"),
+            "active_fvgs": len(ltf.get("fvgs") or []),
+            "order_blocks": len(ltf.get("order_blocks") or []),
+            "sweeps": len(ltf.get("sweeps") or []),
+            "dealing_zone": (ltf.get("dealing_range") or {}).get("zone"),
+            "regime_notes": (context.get("intermarket") or {}).get("regime_notes"),
+        }, default=str)
+        res_b, mod_b = _call_groq_json(client, desk_b_sys, desk_b_usr, fallback_model, primary_model, max_tokens=400)
+        if "error" not in res_b:
+            for r in agent_reports:
+                if r.agent_id == 5 and res_b.get("tech_summary"):
+                    r.raw_summary = str(res_b["tech_summary"])
+                    r.model_used = mod_b
+                elif r.agent_id == 6 and res_b.get("smc_summary"):
+                    r.raw_summary = str(res_b["smc_summary"])
+                    r.model_used = mod_b
+                elif r.agent_id == 9 and res_b.get("intermarket_summary"):
+                    r.raw_summary = str(res_b["intermarket_summary"])
+                    r.model_used = mod_b
 
-    def _safe_float(val: Any) -> Optional[float]:
-        try:
-            return round(float(val), 4) if val is not None else None
-        except Exception:
-            return None
+        # Call 3: Agent 12 Chief Trading Officer / Supervisor Synthesis (Primary 120B)
+        if progress_callback:
+            progress_callback(0.92, "Running Agent 12: Chief Trading Officer Supervisor...")
+        sup_sys = (
+            "You are Agent 12 — Chief Trading Officer (Supervisor) at an institutional Gold desk. "
+            "You are given a deterministic quantitative confluence plan that ALREADY calculated a valid "
+            "Entry Zone, Stop Loss, TP1/TP2/TP3, and Risk/Reward from verified price/SMC/ATR data. "
+            "IMPORTANT: Do NOT paralyze the trader into WAIT merely because optional paid feeds (COMEX GEX, L2 footprint, "
+            "or unkeyed calendar) are unavailable — acknowledge those gaps honestly while evaluating the real Trend Bias, "
+            "SMC structure, Macro Yields, Intermarket correlations, and COT positioning. "
+            "Return valid JSON ONLY with keys: "
+            '{"recommendation": "BUY|SELL|WAIT", "confidence_pct": 0-100, '
+            '"decision_rationale": "concise 2-4 sentence institutional synthesis", '
+            '"bullish_scenario": "1 crisp sentence with price level", '
+            '"bearish_scenario": "1 crisp sentence with price level"}.'
+        )
+        sup_usr = json.dumps({
+            "instrument": snap.get("instrument"),
+            "price": snap.get("last_price"),
+            "quant_plan": {
+                "recommended_direction": plan["recommendation"],
+                "confluence_score": plan["confluence_score"],
+                "pillar_scores": plan["pillar_scores"],
+                "entry_zone": plan["entry_zone"],
+                "stop_loss": plan["stop_loss"],
+                "tp1": plan["take_profit_1"],
+                "tp2": plan["take_profit_2"],
+                "tp3": plan["take_profit_3"],
+                "risk_reward": plan["risk_reward_ratio"],
+            },
+            "desks": {
+                "macro": agent_reports[1].raw_summary,
+                "news": agent_reports[3].raw_summary,
+                "technical": agent_reports[4].raw_summary,
+                "smc": agent_reports[5].raw_summary,
+                "intermarket": agent_reports[8].raw_summary,
+                "cot": agent_reports[9].raw_summary,
+            },
+            "voice_note": voice_note_context[:400],
+        }, default=str)
 
-    rec = str(sup_json.get("recommendation", "WAIT")).upper()
-    if rec not in ("BUY", "SELL", "WAIT"):
-        rec = "WAIT"
+        sup_json, used_sup_model = _call_groq_json(client, sup_sys, sup_usr, primary_model, fallback_model, max_tokens=600)
+        if "error" not in sup_json:
+            llm_rec = str(sup_json.get("recommendation", plan["recommendation"])).upper()
+            if llm_rec in ("BUY", "SELL", "WAIT") and snap.get("last_price") is not None:
+                plan["recommendation"] = llm_rec
+            if sup_json.get("confidence_pct") is not None:
+                try:
+                    plan["confidence_pct"] = int(max(15, min(90, int(sup_json["confidence_pct"]))))
+                except Exception:
+                    pass
+            if sup_json.get("decision_rationale"):
+                rationale = str(sup_json["decision_rationale"])
+            if sup_json.get("bullish_scenario"):
+                bull_scen = str(sup_json["bullish_scenario"])
+            if sup_json.get("bearish_scenario"):
+                bear_scen = str(sup_json["bearish_scenario"])
 
-    # Hard safety check: cannot BUY/SELL without valid current price
-    if snap.get("last_price") is None:
-        rec = "WAIT"
+    if progress_callback:
+        progress_callback(1.0, "Complete!")
 
     return FinalTradeDecision(
         instrument=snap.get("instrument", "XAUUSD"),
         current_price=snap.get("last_price"),
-        data_status_summary=f"Market: {(snap.get('provenance') or {}).get('status', 'UNAVAILABLE')} | Symbol: {snap.get('symbol_used')} ({snap.get('market_type')})",
-        htf_trend=str(sup_json.get("htf_trend", htf.get("bias", "NEUTRAL"))),
-        ltf_structure=str(sup_json.get("ltf_structure", ltf.get("bias", "NEUTRAL"))),
-        macro_bias=str(sup_json.get("macro_bias", "NEUTRAL")),
-        event_risk=str(sup_json.get("event_risk", "Check calendar")),
-        news_geopolitical_risk=str(sup_json.get("news_geopolitical_risk", "See news feed")),
-        liquidity_positioning=str(sup_json.get("liquidity_positioning", "See COT/SMC")),
-        orderflow_confirmation=str(sup_json.get("orderflow_confirmation", "UNAVAILABLE")),
-        options_gex_confirmation=str(sup_json.get("options_gex_confirmation", "UNAVAILABLE")),
+        data_status_summary=f"Market: {_clean_status((snap.get('provenance') or {}).get('status'))} | Symbol: {snap.get('symbol_used')} ({snap.get('market_type')})",
+        htf_trend=f"{htf.get('bias', 'NEUTRAL')} ({htf.get('ema_regime', '')})",
+        ltf_structure=f"{ltf.get('bias', 'NEUTRAL')} · Zone: {(ltf.get('dealing_range') or {}).get('zone', 'N/A')}",
+        macro_bias=f"{macro.get('gold_macro_bias', 'NEUTRAL')} ({macro.get('gold_macro_score', 0):+d}/100, {macro.get('available_series', 0)}/6 series)",
+        event_risk=f"{(context.get('calendar') or {}).get('high_impact_count', 0)} high-impact events loaded",
+        news_geopolitical_risk=f"{(context.get('news') or {}).get('high_severity_count', 0)} high-severity headlines",
+        liquidity_positioning=f"COT Spec Net: {((context.get('cot') or {}).get('latest') or {}).get('spec_net', 'N/A')} | POC: {vp.get('poc', 'N/A')}",
+        orderflow_confirmation=vp.get("cvd_status", "Proxy volume only"),
+        options_gex_confirmation=_clean_status(gex.get("comex_gold_gex_status")),
         key_support=(ltf.get("key_levels") or {}).get("nearest_support"),
         key_resistance=(ltf.get("key_levels") or {}).get("nearest_resistance"),
-        entry_zone=str(sup_json.get("entry_zone", f"Near {snap.get('last_price')}")),
-        stop_loss=_safe_float(sup_json.get("stop_loss")) or risk.get("stop_loss"),
-        take_profit_1=_safe_float(sup_json.get("take_profit_1")) or risk.get("take_profit_1"),
-        take_profit_2=_safe_float(sup_json.get("take_profit_2")) or risk.get("take_profit_2"),
-        take_profit_3=_safe_float(sup_json.get("take_profit_3")) or risk.get("take_profit_3"),
-        risk_reward_ratio=str(sup_json.get("risk_reward_ratio", f"1:{risk.get('rr_tp1', 'N/A')}")),
-        invalidation_level=_safe_float(sup_json.get("invalidation_level")) or risk.get("stop_loss"),
-        bullish_scenario=str(sup_json.get("bullish_scenario", "")),
-        bearish_scenario=str(sup_json.get("bearish_scenario", "")),
-        confidence_pct=int(max(0, min(100, int(sup_json.get("confidence_pct", 0) or 0)))),
-        recommendation=rec,
-        decision_rationale=str(sup_json.get("decision_rationale", "")),
-        model_used=sup_model,
+        entry_zone=plan["entry_zone"],
+        stop_loss=plan["stop_loss"],
+        take_profit_1=plan["take_profit_1"],
+        take_profit_2=plan["take_profit_2"],
+        take_profit_3=plan["take_profit_3"],
+        risk_reward_ratio=plan["risk_reward_ratio"],
+        invalidation_level=plan["invalidation_level"],
+        bullish_scenario=bull_scen,
+        bearish_scenario=bear_scen,
+        confidence_pct=plan["confidence_pct"],
+        recommendation=plan["recommendation"],
+        decision_rationale=rationale,
+        model_used=used_sup_model,
+        confluence_score=plan["confluence_score"],
+        pillar_scores=plan["pillar_scores"],
+        trade_plan_meta=plan["sizing"],
         agent_reports=agent_reports,
     )
